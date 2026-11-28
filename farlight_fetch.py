@@ -29,6 +29,27 @@ async def _visible(locator, timeout=2500):
         return False
 
 
+async def _dismiss_consent_modal(page, timeout_ms=4000):
+    """The site can show a "Please read and agree to the following terms: USER AGREEMENT and PRIVACY" dialog
+    on top of everything else — on first load, and sometimes again right after submitting login — with its
+    own "Accept and log in" button, separate from the in-form agreement checkbox _login already handles.
+    Click it away if present; a harmless no-op (and fast) if it isn't."""
+    waited = 0
+    while waited <= timeout_ms:
+        for frame in page.frames:
+            try:
+                btn = frame.get_by_text("Accept and log in", exact=False)
+                if await btn.count() and await btn.first.is_visible():
+                    await btn.first.click(timeout=2000)
+                    await page.wait_for_timeout(300)
+                    return True
+            except Exception:
+                continue
+        await page.wait_for_timeout(250)
+        waited += 250
+    return False
+
+
 async def _login_frame(page, timeout_ms=STEP_TIMEOUT):
     """The sign-in popup may live in an iframe: return whichever frame (page or iframe) shows the email box."""
     waited = 0
@@ -46,9 +67,11 @@ async def _login_frame(page, timeout_ms=STEP_TIMEOUT):
 
 
 async def _login(page, email, password):
+    await _dismiss_consent_modal(page)
     frame = await _login_frame(page, 3000)
     if frame is None:
         # Not logged in and no popup yet: open it from the header
+        await _dismiss_consent_modal(page, timeout_ms=1500)
         await page.get_by_text("Log In", exact=False).first.click(timeout=STEP_TIMEOUT)
         frame = await _login_frame(page)
     if frame is None:
@@ -68,6 +91,8 @@ async def _login(page, email, password):
     if box:
         await page.mouse.click(box["x"] - 14, box["y"] + min(10, box["height"] / 2))
     await frame.get_by_text("Login", exact=True).last.click(timeout=STEP_TIMEOUT)
+    # The consent dialog can reappear right after submitting login, before the character page loads
+    await _dismiss_consent_modal(page, timeout_ms=6000)
     # Either the character card shows straight away, or a "Select Character" popup asks which lord to use
     await page.wait_for_function(
         "() => document.body.innerText.includes('Character ID') || document.body.innerText.includes('Select Character')",
@@ -105,6 +130,7 @@ async def fetch_current_kvk_servers(page):
     the KvK Seasons page. Returns a list of ints, or None if the page didn't look as expected (never raises)."""
     try:
         await page.goto(COMPARE_URL, wait_until="networkidle", timeout=60_000)
+        await _dismiss_consent_modal(page, timeout_ms=2000)
         await page.get_by_text("In Progress", exact=True).first.wait_for(state="visible", timeout=15_000)
         servers = await page.evaluate(_FIND_KVK_SEASON_SERVERS_JS)
         return sorted(set(servers)) if servers else None
@@ -218,6 +244,7 @@ async def fetch_realm_members(email, password, start_iso, end_iso):
                 kvk_servers = await fetch_current_kvk_servers(page)
                 step = "opening Realm Members"
                 await page.goto(MEMBERS_URL, wait_until="networkidle", timeout=60_000)
+                await _dismiss_consent_modal(page, timeout_ms=2000)
                 if not await _visible(page.get_by_text("Member list", exact=False), 8000):
                     raise FetchError("The Realm Members page didn't show its member list")
                 step = "choosing the date range"
