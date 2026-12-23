@@ -516,11 +516,20 @@ async def fetch_highest_power_at_date(account_id, selected_date):
 
 async def fetch_advanced_stats_ranged(account_id, start_date, end_date):
     """
-    Fetch the "Advanced War Stats" block (Infantry/Cavalry/Mage/Marksman/Other Merits,
-    T4/T5 Units Rss Healed, T4/T5 Units Dead) for a date RANGE (start_date to end_date),
-    same as the main season stats. Confirmed via direct browser test that this section
-    IS present and correctly scoped on the ranged view (?start_date=X&end_date=Y).
-    Returns a dict of the 7 fields (values as raw strings like "+16,161,386"), or all-None on failure.
+    Fetch the "Advanced War Stats" block (Infantry/Cavalry/Mage/Marksman/Other/Enemy Merits,
+    T4/T5 Units Dead, T4/T5 Resource Healed, T4/T5 Severely Wounded) for a date RANGE
+    (start_date to end_date), same as the main season stats. Confirmed via direct browser
+    test that this section IS present and correctly scoped on the ranged view
+    (?start_date=X&end_date=Y).
+
+    Call of Stats split its old combined "T4/T5 Units Rss Healed"/"T4/T5 Units Dead" rows
+    into separate T4 and T5 rows (and added Enemy Merits / Severely Wounded) in Dec 2026.
+    We scrape the new split rows and keep storing one combined total under the same
+    t45_healed/t45_dead keys everything downstream already expects (DB columns, grading,
+    !progress display, etc.), so nothing else needs to change. The old combined labels are
+    scraped too, as a fallback, in case any cached/old-format page still renders them.
+
+    Returns a dict (values as raw strings like "+16,161,386"), or all-None on failure.
     """
     import re
 
@@ -531,10 +540,31 @@ async def fetch_advanced_stats_ranged(account_id, start_date, end_date):
         "mage_merits": "Mage Merits",
         "marksman_merits": "Marksman Merits",
         "other_merits": "Other Merits",
-        "t45_healed": "T4/T5 Units Rss Healed",
-        "t45_dead": "T4/T5 Units Dead",
+        "enemy_merits": "Enemy Merits",
+        "t4_healed": "T4 Resource Healed",
+        "t5_healed": "T5 Resource Healed",
+        "t4_dead": "T4 Units Dead",
+        "t5_dead": "T5 Units Dead",
+        "t4_sevs": "T4 Severely Wounded",
+        "t5_sevs": "T5 Severely Wounded",
+        "_t45_healed_old": "T4/T5 Units Rss Healed",
+        "_t45_dead_old": "T4/T5 Units Dead",
     }
     result = {k: None for k in field_labels}
+    result["t45_healed"] = None
+    result["t45_dead"] = None
+
+    def _sum_raw(a, b):
+        """Sum two raw stat strings like '+16,161,386', keeping None when neither was found
+        (so the many `if result['t45_dead']`-style falsy checks downstream keep working)."""
+        if not a and not b:
+            return None
+        def _n(v):
+            try:
+                return int(str(v).replace("+", "").replace(",", "").strip())
+            except Exception:
+                return 0
+        return f"+{_n(a) + _n(b):,}"
 
     for attempt in range(3):
         try:
@@ -568,8 +598,13 @@ async def fetch_advanced_stats_ranged(account_id, start_date, end_date):
                     if match:
                         result[key] = match.group(1).strip()
 
-                if any(v for v in result.values()):
-                    log_info(f"[ADV RANGED] {account_id} @ {start_date}->{end_date}: t45_healed={result['t45_healed']}")
+                # Prefer an old-format combined row if one was found (unlikely post-migration,
+                # kept only as a safety net); otherwise sum the new split T4+T5 rows.
+                result["t45_healed"] = result.get("_t45_healed_old") or _sum_raw(result.get("t4_healed"), result.get("t5_healed"))
+                result["t45_dead"] = result.get("_t45_dead_old") or _sum_raw(result.get("t4_dead"), result.get("t5_dead"))
+
+                if any(v for k, v in result.items() if not k.startswith("_")):
+                    log_info(f"[ADV RANGED] {account_id} @ {start_date}->{end_date}: t45_healed={result['t45_healed']} t45_dead={result['t45_dead']}")
                     return result
 
                 if attempt == 2:
@@ -3414,6 +3449,7 @@ def parse_stats(html):
         "mage_merits": None,
         "marksman_merits": None,
         "other_merits": None,
+        "enemy_merits": None,
         "t45_healed": None,
         "t45_dead": None
     }
@@ -3507,9 +3543,25 @@ def parse_stats(html):
         stats["mage_merits"] = find_stat_value("Mage Merits")
         stats["marksman_merits"] = find_stat_value("Marksman Merits")
         stats["other_merits"] = find_stat_value("Other Merits")
-        stats["t45_healed"] = find_stat_value("T4/T5 Units Rss Healed")
-        stats["t45_dead"] = find_stat_value("T4/T5 Units Dead")
-        
+        stats["enemy_merits"] = find_stat_value("Enemy Merits")
+        # COS split the old combined "T4/T5 Units Rss Healed"/"T4/T5 Units Dead" rows into
+        # separate T4 and T5 rows in Dec 2026. Scrape the new split rows and sum them into
+        # the same t45_healed/t45_dead keys everything downstream already expects; fall back
+        # to the old combined label in case an old-format page is ever still served.
+        def _sum_raw(a, b):
+            if not a and not b:
+                return None
+            def _n(v):
+                try:
+                    return int(str(v).replace("+", "").replace(",", "").strip())
+                except Exception:
+                    return 0
+            return f"+{_n(a) + _n(b):,}"
+        stats["t45_healed"] = (find_stat_value("T4/T5 Units Rss Healed")
+                                or _sum_raw(find_stat_value("T4 Resource Healed"), find_stat_value("T5 Resource Healed")))
+        stats["t45_dead"] = (find_stat_value("T4/T5 Units Dead")
+                              or _sum_raw(find_stat_value("T4 Units Dead"), find_stat_value("T5 Units Dead")))
+
         found_count = len([v for v in stats.values() if v])
         log_info(f"[PARSE] Successfully parsed stats: {found_count} fields found")
         log_info(f"[PARSE] Lord name: {stats['lord_name']}")
