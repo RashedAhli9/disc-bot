@@ -250,7 +250,7 @@ def render_progress_card(d):
     kills, deads, healed (str), kills_rank, deads_rank, healed_rank
     deads_req: {deaths, required, level('good'|'mid'|'bad'), done}
     troops: [(label, int, rank)], others: [(label, int, rank|None)]
-    rss: [(label, str)], rss_total(int), mana_est(int)
+    rss: [(label, str)], rss_total(int), mana_est(int) -- shown under the Healed tile
     coins(str), pets(str), decos(str)
     notes: [str]
     Returns BytesIO PNG."""
@@ -327,19 +327,25 @@ def render_progress_card(d):
             return None
         return f"T4 {_fmt(split[0]) if split[0] else 0}  ·  T5 {_fmt(split[1]) if split[1] else 0}"
 
+    # No "assuming T5" caveat needed any more -- Call of Stats now reports T4/T5 Healed
+    # separately, so this is the exact (T4 x rate) + (T5 x rate) mana spend, not an estimate.
+    healed_mana_sub = f"Mana spent  +{_fmt(d['mana_est'])}" if d.get("mana_est") else None
+
     combat = []
     if d.get("kills"):
-        combat.append(("Kills", d["kills"], ORANGE, d.get("kills_rank"), None))
+        combat.append(("Kills", d["kills"], ORANGE, d.get("kills_rank"), None, None))
     if d.get("deads"):
-        combat.append(("Deads", d["deads"], RED, d.get("deads_rank"), _split_sub(d.get("deads_split"))))
+        combat.append(("Deads", d["deads"], RED, d.get("deads_rank"), _split_sub(d.get("deads_split")), None))
     if d.get("healed"):
-        combat.append(("Healed", d["healed"], PURPLE, d.get("healed_rank"), _split_sub(d.get("healed_split"))))
+        combat.append(("Healed", d["healed"], PURPLE, d.get("healed_rank"), _split_sub(d.get("healed_split")),
+                       healed_mana_sub))
     if combat:
         n = len(combat)
-        ch = 128 if any(sub for *_, sub in combat) else 104
+        ch = 152 if any(sub2 for *_, sub, sub2 in combat) else (128 if any(sub for *_, sub, _ in combat) else 104)
         tw = (W - 2 * PAD - 16 * (n - 1)) // n
-        for i, (lab, val, col, rk, sub) in enumerate(combat):
-            c.tile(PAD + i * (tw + 16), y, tw, ch, lab, str(val).lstrip("+"), col, sub, rk, value_size=30)
+        for i, (lab, val, col, rk, sub, sub2) in enumerate(combat):
+            c.tile(PAD + i * (tw + 16), y, tw, ch, lab, str(val).lstrip("+"), col, sub, rk, value_size=30,
+                   sub2=sub2, sub2_color=PURPLE)
         y += ch + 16
 
     # ---------- deads requirement ----------
@@ -392,8 +398,10 @@ def render_progress_card(d):
     chips = []
     for lab, val in d.get("rss") or []:
         chips.append((lab, val))
-    if chips or d.get("mana_est"):
-        hh = 96 if d.get("mana_est") else 72
+    if chips:
+        # Mana spent (est.) now shows under the Healed tile above instead of here, since it's
+        # derived directly from the Healed figure.
+        hh = 72
         c.rect(PAD, y, W - 2 * PAD, hh, PANEL)
         c.text(PAD + 28, y + 18, "RESOURCES GATHERED", "s", 13, MUTED)
         cx = PAD + 28
@@ -404,8 +412,6 @@ def render_progress_card(d):
             cx += lw + 8 + c.text_w(str(val).lstrip("+"), "b", 16) + 32
         if d.get("rss_total"):
             c.text(W - PAD - 28, y + 18, f"Total {_fmt(d['rss_total'])}", "b", 15, GREEN, anchor="ra")
-        if d.get("mana_est"):
-            c.text(PAD + 28, y + 72, f"Mana spent (est., assuming T5)  +{_fmt(d['mana_est'])}", "s", 14, PURPLE)
         y += hh + 16
 
     ach = [("Coins spent", d.get("coins")), ("Max pets", d.get("pets")), ("Max decorations", d.get("decos"))]

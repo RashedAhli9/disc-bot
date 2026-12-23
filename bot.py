@@ -5156,18 +5156,27 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
                 combat_value += "\n\n" + _deads_line
             embed.add_field(name="Kills / Deads / T4/T5 Units Rss Healed", value=combat_value, inline=False)
 
-        # Mana Spent — estimated the same way as !stopmana used to, assuming it's all T5.
-        # Guild-side !progress only has the COMBINED T4/T5 Healed figure (unlike the server
-        # Excel export used by !stopmana, which has the real T4/T5 split) — so this can't be
-        # computed exactly here, only estimated using the real T5 rate as a conservative guess.
-        mana_source = _parse_stat_num(t45_healed_val)
-        if mana_source:
-            mana_spent_est = mana_source * mana_per_t5()
+        # Mana Spent — Call of Stats now splits Healed into T4/T5, same as !stopmana's server
+        # Excel export, so this is computed exactly per-tier instead of assuming it's all T5.
+        t4_healed_total, t5_healed_total = _adv_total("t4_healed"), _adv_total("t5_healed")
+        if t4_healed_total or t5_healed_total:
+            mana_spent_est = (t4_healed_total or 0) * mana_per_t4() + (t5_healed_total or 0) * mana_per_t5()
             embed.add_field(
-                name="💧 Mana Spent (est.)",
-                value=f"+{mana_spent_est:,} _(assuming its T5)_",
+                name="💧 Mana Spent",
+                value=f"+{mana_spent_est:,}",
                 inline=False
             )
+        else:
+            # Fallback for a stale/partial fetch where COS hasn't returned the T4/T5 split yet
+            # but the combined Healed figure is present — estimate using the T5 rate.
+            mana_source = _parse_stat_num(t45_healed_val)
+            mana_spent_est = mana_source * mana_per_t5() if mana_source else None
+            if mana_spent_est:
+                embed.add_field(
+                    name="💧 Mana Spent (est.)",
+                    value=f"+{mana_spent_est:,} _(assuming its T5)_",
+                    inline=False
+                )
 
         # RSS Gathered — single compact line
         rss_parts = []
@@ -5213,7 +5222,7 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
         if t45_dead_total:
             other_lines.append(f"💀 T4/T5 Dead: {_fmt(t45_dead_total)}")
         t4_dead_total, t5_dead_total = _adv_total("t4_dead"), _adv_total("t5_dead")
-        t4_healed_total, t5_healed_total = _adv_total("t4_healed"), _adv_total("t5_healed")
+        # t4_healed_total / t5_healed_total already computed above for the Mana Spent field.
 
         if troop_lines:
             embed.add_field(name="Troop Merits (Server Rank)", value="\n".join(troop_lines), inline=True)
@@ -5286,7 +5295,7 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
                                                        ("Ore", "ore_gathered"), ("Mana", "mana_gathered"))
                         if stats.get(k)],
                 "rss_total": total_gathered,
-                "mana_est": (mana_source * mana_per_t5()) if mana_source else None,
+                "mana_est": mana_spent_est,
                 "coins": (f"{exchange_coins_spent:,}" + (f" (+{exchange_coins_gain:,})" if exchange_coins_gain else ""))
                          if exchange_coins_spent is not None else None,
                 "pets": f"{max_pets:,}" if max_pets is not None else None,
