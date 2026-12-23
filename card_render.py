@@ -425,7 +425,12 @@ def render_leaderboard_card(d):
     footer: str. Returns BytesIO PNG."""
     rows = d.get("rows") or []
     accent = d.get("accent") or GOLD_DEFAULT
-    c = _Canvas(2400)
+    rh = 54
+    # The canvas must be allocated tall enough for however many rows we're given — it used to be a fixed
+    # 2400px, which quietly clipped and black-padded any list past ~40 rows (e.g. after bumping top-N to 50).
+    panel_h = (20 + len(rows) * rh + 10 + (64 if d.get("me_row") else 0)) if rows else 0
+    needed = PAD + 96 + 16 + (panel_h + 16 if rows else 0) + (26 if d.get("footer") else 0) + 10 + PAD
+    c = _Canvas(max(needed, 200))
     y = PAD
 
     # header
@@ -442,8 +447,6 @@ def render_leaderboard_card(d):
     # one list, medals for the top 3
     rest = rows
     if rest:
-        rh = 54
-        panel_h = 20 + len(rest) * rh + 10 + (64 if d.get("me_row") else 0)
         c.rect(PAD, y, W - 2 * PAD, panel_h, PANEL)
         top = rows[0]["val"] or 1
         ry = y + 20
