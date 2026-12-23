@@ -235,6 +235,14 @@ def _fmt(n):
         return str(n)
 
 
+def _n(raw):
+    """Raw stat string like '+2,815,373' -> int, 0 on failure."""
+    try:
+        return int(str(raw).replace("+", "").replace(",", "").strip())
+    except Exception:
+        return 0
+
+
 def render_progress_card(d):
     """d keys (all optional unless noted):
     tag, name(req), season(req), start, end, account_id, single_day
@@ -296,25 +304,43 @@ def render_progress_card(d):
             sub2c = RED if diff < 0 else GREEN
         c.tile(PAD, y, half, th, "Power", pv, GREEN, sub, d.get("power_rank"), sub2=sub2, sub2_color=sub2c)
     if d.get("merits"):
-        sub = f"{d['merits_pct']} of power" if d.get("merits_pct") else None
-        c.tile(PAD + half + 16, y, half, th, "Merits", d["merits"].lstrip("+"), RED, sub, d.get("merits_rank"),
-               spark=d.get("merits_spark"))
+        # Enemy Merits (merits earned fighting real enemies) is the headline number here, not
+        # total Merits — total Merits also counts friendly-fire merit trading, which doesn't
+        # reflect real contribution. Total Merits is kept as context underneath instead.
+        total_m = _n(d["merits"])
+        enemy_m = d.get("enemy_merits")
+        if enemy_m:
+            enemy_n = _n(enemy_m)
+            pct = f"{enemy_n / total_m * 100:.1f}% of {_fmt(total_m)} total merits" if total_m else None
+            sub2 = f"{d['merits_pct']} of power" if d.get("merits_pct") else None
+            c.tile(PAD + half + 16, y, half, th, "Enemy Merits", enemy_m.lstrip("+"), RED, pct, d.get("merits_rank"),
+                   sub2=sub2, spark=d.get("merits_spark"))
+        else:
+            sub = f"{d['merits_pct']} of power" if d.get("merits_pct") else None
+            c.tile(PAD + half + 16, y, half, th, "Merits", d["merits"].lstrip("+"), RED, sub, d.get("merits_rank"),
+                   spark=d.get("merits_spark"))
     y += th + 16
 
     # ---------- combat row ----------
+    def _split_sub(split):
+        if not split or not (split[0] or split[1]):
+            return None
+        return f"T4 {_fmt(split[0]) if split[0] else 0}  ·  T5 {_fmt(split[1]) if split[1] else 0}"
+
     combat = []
     if d.get("kills"):
-        combat.append(("Kills", d["kills"], ORANGE, d.get("kills_rank")))
+        combat.append(("Kills", d["kills"], ORANGE, d.get("kills_rank"), None))
     if d.get("deads"):
-        combat.append(("Deads", d["deads"], RED, d.get("deads_rank")))
+        combat.append(("Deads", d["deads"], RED, d.get("deads_rank"), _split_sub(d.get("deads_split"))))
     if d.get("healed"):
-        combat.append(("Healed", d["healed"], PURPLE, d.get("healed_rank")))
+        combat.append(("Healed", d["healed"], PURPLE, d.get("healed_rank"), _split_sub(d.get("healed_split"))))
     if combat:
         n = len(combat)
+        ch = 128 if any(sub for *_, sub in combat) else 104
         tw = (W - 2 * PAD - 16 * (n - 1)) // n
-        for i, (lab, val, col, rk) in enumerate(combat):
-            c.tile(PAD + i * (tw + 16), y, tw, 104, lab, str(val).lstrip("+"), col, None, rk, value_size=30)
-        y += 104 + 16
+        for i, (lab, val, col, rk, sub) in enumerate(combat):
+            c.tile(PAD + i * (tw + 16), y, tw, ch, lab, str(val).lstrip("+"), col, sub, rk, value_size=30)
+        y += ch + 16
 
     # ---------- deads requirement ----------
     dr = d.get("deads_req")

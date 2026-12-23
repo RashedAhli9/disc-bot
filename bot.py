@@ -3450,6 +3450,10 @@ def parse_stats(html):
         "marksman_merits": None,
         "other_merits": None,
         "enemy_merits": None,
+        "t4_dead": None,
+        "t5_dead": None,
+        "t4_healed": None,
+        "t5_healed": None,
         "t45_healed": None,
         "t45_dead": None
     }
@@ -3557,10 +3561,12 @@ def parse_stats(html):
                 except Exception:
                     return 0
             return f"+{_n(a) + _n(b):,}"
-        stats["t45_healed"] = (find_stat_value("T4/T5 Units Rss Healed")
-                                or _sum_raw(find_stat_value("T4 Resource Healed"), find_stat_value("T5 Resource Healed")))
-        stats["t45_dead"] = (find_stat_value("T4/T5 Units Dead")
-                              or _sum_raw(find_stat_value("T4 Units Dead"), find_stat_value("T5 Units Dead")))
+        stats["t4_healed"] = find_stat_value("T4 Resource Healed")
+        stats["t5_healed"] = find_stat_value("T5 Resource Healed")
+        stats["t4_dead"] = find_stat_value("T4 Units Dead")
+        stats["t5_dead"] = find_stat_value("T5 Units Dead")
+        stats["t45_healed"] = find_stat_value("T4/T5 Units Rss Healed") or _sum_raw(stats["t4_healed"], stats["t5_healed"])
+        stats["t45_dead"] = find_stat_value("T4/T5 Units Dead") or _sum_raw(stats["t4_dead"], stats["t5_dead"])
 
         found_count = len([v for v in stats.values() if v])
         log_info(f"[PARSE] Successfully parsed stats: {found_count} fields found")
@@ -5206,6 +5212,8 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
         t45_dead_total = _adv_total("t45_dead")
         if t45_dead_total:
             other_lines.append(f"💀 T4/T5 Dead: {_fmt(t45_dead_total)}")
+        t4_dead_total, t5_dead_total = _adv_total("t4_dead"), _adv_total("t5_dead")
+        t4_healed_total, t5_healed_total = _adv_total("t4_healed"), _adv_total("t5_healed")
 
         if troop_lines:
             embed.add_field(name="Troop Merits (Server Rank)", value="\n".join(troop_lines), inline=True)
@@ -5258,9 +5266,12 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
                 "power": highest_power or None, "power_gain": power_gain or None, "power_rank": _rk(power_rank),
                 "power_now": _pw_now, "power_now_date": _pw_now_date,
                 "merits": stats.get("merits"), "merits_pct": stats.get("merits_pct"), "merits_rank": _rk(merits_rank),
+                "enemy_merits": stats.get("enemy_merits"),
                 "kills": stats.get("kills_gain"), "kills_rank": _rk(kills_rank),
                 "deads": stats.get("deads_gain"), "deads_rank": _rk(deads_rank),
+                "deads_split": (t4_dead_total, t5_dead_total) if (t4_dead_total or t5_dead_total) else None,
                 "healed": t45_healed_val, "healed_rank": _rk(healed_rank),
+                "healed_split": (t4_healed_total, t5_healed_total) if (t4_healed_total or t5_healed_total) else None,
                 "deads_req": _dprog,
                 "grade": _grade,
                 "merits_spark": db_get_series(season_id, account_id, "merits"),
@@ -13493,13 +13504,20 @@ async def stopheal(ctx, *, arg: str = None):
     await _server_leaderboard(ctx, None, "healing", "❤️", "Healing", top, player, group_only)
 
 def mana_per_t5():
-    """Mana cost per T5 unit healed (a /settings value)."""
-    return int(get_setting("heal_mana_t5"))
+    """Mana cost per T5 unit healed (a /settings value). Clamped to at least 1 so a bad/zero
+    setting can't silently zero out the Mana Spent estimate on !progress."""
+    try:
+        return max(1, int(get_setting("heal_mana_t5")))
+    except Exception:
+        return SETTINGS_SCHEMA["heal_mana_t5"]["default"]
 
 
 def mana_per_t4():
-    """Mana cost per T4 unit healed (a /settings value)."""
-    return int(get_setting("heal_mana_t4"))
+    """Mana cost per T4 unit healed (a /settings value). Clamped to at least 1, same reason as mana_per_t5()."""
+    try:
+        return max(1, int(get_setting("heal_mana_t4")))
+    except Exception:
+        return SETTINGS_SCHEMA["heal_mana_t4"]["default"]
 
 @bot.command(name="stopmana")
 async def stopmana(ctx, *, arg: str = None):
