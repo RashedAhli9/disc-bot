@@ -1763,7 +1763,7 @@ GRADE_STEPS = [(90, "S"), (75, "A"), (60, "B"), (45, "C"), (30, "D"), (0, "F")]
 async def member_grade(merits, deaths, highest_power, deads_prog):
     """Letter grade S..F from up to three 0-100 scores (equal weight, only the ones we can compute):
     deads pace vs the season requirement, and merits/deads as % of power vs the #25 lord of the benchmark
-    (the 7 strongest servers' top 100). Returns {letter, score, parts, text} or None."""
+    (the strongest servers' top 100). Returns {letter, score, parts, text} or None."""
     parts = {}
     try:
         if deads_prog and deads_prog.get("pace") is not None:
@@ -1787,7 +1787,7 @@ async def member_grade(merits, deaths, highest_power, deads_prog):
     letter = next(l for floor, l in GRADE_STEPS if score >= floor)
     text = " · ".join(f"{k} {v:.0f}" for k, v in parts.items())
     return {"letter": letter, "score": score, "parts": parts,
-            "text": f"Grade {letter} ({score:.0f}/100): {text}. Ratios are scored against the #25 lord of the 7 strongest servers."}
+            "text": f"Grade {letter} ({score:.0f}/100): {text}. Ratios are scored against the #25 lord of the {cos_bench_server_count()} strongest servers."}
 
 
 def embed_to_text(embed):
@@ -6925,7 +6925,7 @@ def _ask_resolve_account_id(ctx, player_input):
 
 
 # ============================================================
-# CALL OF STATS BENCHMARK — how the 7 strongest KvK-matchup servers perform THIS season
+# CALL OF STATS BENCHMARK — how the strongest KvK-matchup servers perform THIS season
 # ============================================================
 # The global leaderboard on callofstats.com only shows the top 100 lords per stat, so this gives cutoffs
 # (#1, #10, #25, #50, #100), not a full percentile. The window is always season start -> today, so every
@@ -6935,25 +6935,70 @@ def cos_bench_servers_url_part():
     day by the server Excel fetch when it can read the account's current KvK matchup."""
     raw = get_setting("cos_bench_servers")
     nums = re.findall(r"\d+", str(raw))
-    return "%2C".join(nums) if nums else "221%2C249%2C283%2C357%2C375%2C509%2C701"
+    return "%2C".join(nums) if nums else "60%2C269%2C283%2C320%2C345%2C375%2C620%2C719"
+
+
+def cos_bench_server_count():
+    """How many servers are in the current benchmark group — the group's size varies by KvK
+    matchup (it isn't always 7), so user-facing text should say this instead of a hardcoded number."""
+    raw = get_setting("cos_bench_servers")
+    nums = re.findall(r"\d+", str(raw))
+    return len(nums) if nums else 8
+# COS removed the combined "T4/T5 units dead"/"T4/T5 units rss healed" stat keys in Dec 2026 and
+# split them into separate t4_dead/t5_dead and t4_rss_healed/t5_rss_healed keys (it also added
+# enemy_merits and t4_sevs/t5_sevs). A kind that needs a now-split stat lists both halves under
+# "ratio_parts" (for a ratio vs. highest_power) or "stat_parts" (for a raw total); cos_bench_refresh
+# fetches each half as its own page and sums them per-lord, so the combined cutoff still lines up
+# with the bot's own combined t45_dead/t45_healed figures.
 COS_BENCH_KINDS = {
-    "deads": {"label": "T4/T5 units dead ÷ highest power", "ratio": ("t4_t5_units_dead", "highest_power"), "pct": True},
+    "deads": {"label": "T4/T5 units dead ÷ highest power", "ratio_parts": ("t4_dead", "t5_dead"), "denom": "highest_power", "pct": True},
     "merits": {"label": "merits ÷ highest power", "ratio": ("merits", "highest_power"), "pct": True},
-    "healed": {"label": "T4/T5 resources healed", "stat": "t4_t5_units_rss_healed", "pct": False},
+    "healed": {"label": "T4/T5 resources healed", "stat_parts": ("t4_rss_healed", "t5_rss_healed"), "pct": False},
+    "enemy_merits": {"label": "enemy merits ÷ highest power", "ratio": ("enemy_merits", "highest_power"), "pct": True},
+    "sevs": {"label": "T4/T5 severely wounded ÷ highest power", "ratio_parts": ("t4_sevs", "t5_sevs"), "denom": "highest_power", "pct": True},
 }
 COS_BENCH_MAX_AGE_HOURS = 6
 
 
-def _cos_bench_url(kind, start, end):
+def _cos_bench_urls(kind, start, end):
+    """URL(s) to fetch for this kind — more than one only for a kind whose stat COS now splits
+    into separate T4/T5 pages (see COS_BENCH_KINDS comment above); cos_bench_refresh sums them."""
     k = COS_BENCH_KINDS[kind]
-    if "ratio" in k:
-        q = f"ratio_mode=true&ratio_stat_1={k['ratio'][0]}&ratio_stat_2={k['ratio'][1]}&main_stat=__ratio__"
-    else:
-        q = f"ratio_mode=false&ratio_stat_1=&ratio_stat_2=&main_stat={k['stat']}"
-    return (f"https://callofstats.com/global_leaderboard/results?{q}&lord_id=&operator_lord_id=%3E%3D&power="
+    base = (f"https://callofstats.com/global_leaderboard/results?{{q}}&lord_id=&operator_lord_id=%3E%3D&power="
             f"&operator_power=%3E%3D&town_hall=&operator_town_hall=%3E%3D&faction=&alliance_display=&alliance="
             f"&kvk_pool=&server={cos_bench_servers_url_part()}&operator_server=%3E%3D&order=highest&compare=true"
             f"&start_date={start}&end_date={end}")
+    if "ratio" in k:
+        q = f"ratio_mode=true&ratio_stat_1={k['ratio'][0]}&ratio_stat_2={k['ratio'][1]}&main_stat=__ratio__"
+        return [base.format(q=q)]
+    if "ratio_parts" in k:
+        urls = []
+        for part in k["ratio_parts"]:
+            q = f"ratio_mode=true&ratio_stat_1={part}&ratio_stat_2={k['denom']}&main_stat=__ratio__"
+            urls.append(base.format(q=q))
+        return urls
+    if "stat_parts" in k:
+        return [base.format(q=f"ratio_mode=false&ratio_stat_1=&ratio_stat_2=&main_stat={p}") for p in k["stat_parts"]]
+    q = f"ratio_mode=false&ratio_stat_1=&ratio_stat_2=&main_stat={k['stat']}"
+    return [base.format(q=q)]
+
+
+def _merge_cos_pages(pages):
+    """Sum 'val' per lord across several same-shaped leaderboard pages (the T4+T5 halves of a
+    now-split stat). Each page is independently top-100, so a lord missing from one half is
+    treated as 0 for that half — best effort, same spirit as the existing top-N cutoff approach."""
+    by_lord = {}
+    for page in pages:
+        for r in page:
+            key = r["lord"]
+            if key not in by_lord:
+                by_lord[key] = dict(r)
+            else:
+                by_lord[key]["val"] += r.get("val", 0)
+    merged = sorted(by_lord.values(), key=lambda r: r["val"], reverse=True)
+    for i, r in enumerate(merged, 1):
+        r["rank"] = i
+    return merged
 
 
 def parse_cos_leaderboard(page_html):
@@ -7029,10 +7074,18 @@ async def cos_bench_refresh(force=False):
                 for end in (today, today - timedelta(days=1)):
                     if end.isoformat() < start:
                         continue
-                    async with session.get(_cos_bench_url(kind, start, end.isoformat()), allow_redirects=True) as resp:
-                        page = await resp.text()
-                    rows = parse_cos_leaderboard(page)
-                    if rows:
+                    urls = _cos_bench_urls(kind, start, end.isoformat())
+                    pages = []
+                    for url in urls:
+                        async with session.get(url, allow_redirects=True) as resp:
+                            page = await resp.text()
+                        page_rows = parse_cos_leaderboard(page)
+                        if not page_rows:
+                            pages = []
+                            break
+                        pages.append(page_rows)
+                    if pages:
+                        rows = pages[0] if len(pages) == 1 else _merge_cos_pages(pages)
                         used_end = end.isoformat()
                         break
         except Exception as e:
@@ -7068,7 +7121,7 @@ def cos_bench_line(kind, value, bench):
             where = (f"outside the top {n} — at {value / vals[-1] * 100:.0f}% of the #{n} cutoff "
                      f"(that's still not weak: the top {n} is only ~2% of those servers' lords)")
         return (f"BENCHMARK {label}: this member {_fmt_bench(kind, value)} → {where}. "
-                f"Top-100 scale across the 7 strongest servers, {bench['start']} to {bench['end']}: {scale}.")
+                f"Top-100 scale across the {cos_bench_server_count()} strongest servers, {bench['start']} to {bench['end']}: {scale}.")
     except Exception as e:
         log_info(f"[COS BENCH] line failed: {e}")
         return None
@@ -7100,7 +7153,7 @@ async def cos_bench_for_member(stats, hp):
 
 @bot.command(name="cosbench")
 async def cosbench(ctx, refresh: str = ""):
-    """Ratio leaderboard cutoffs for the 7 strongest servers this season, plus where our group sits."""
+    """Ratio leaderboard cutoffs for the current KvK matchup's strongest servers this season, plus where our group sits."""
     async with ctx.typing():
         bench = await cos_bench_refresh(force=(refresh.lower() == "refresh" and ctx.author.id == OWNER_ID))
     if not bench:
@@ -7109,7 +7162,7 @@ async def cosbench(ctx, refresh: str = ""):
         group_ids = {str(l["account_id"]) for l in get_all_lords_from_guild(ctx.guild)}
     except Exception:
         group_ids = set()
-    embed = discord.Embed(title="📊 Season benchmark — 7 strongest servers", color=0x5865F2)
+    embed = discord.Embed(title=f"📊 Season benchmark — {cos_bench_server_count()} strongest servers", color=0x5865F2)
     for kind, b in bench.items():
         vals = sorted((r["val"] for r in b["rows"]), reverse=True)
         scale = " · ".join(f"#{k} **{_fmt_bench(kind, vals[min(len(vals), k) - 1])}**" for k in (1, 10, 25, 50, 100) if k <= len(vals))
@@ -7334,7 +7387,7 @@ ASK_TOOLS = [
     },
     {
         "name": "show_benchmark",
-        "description": ("Post the season BENCHMARK card: the ratio cutoffs (#1/#10/#25/#50/#100) of the 7 strongest "
+        "description": ("Post the season BENCHMARK card: the ratio cutoffs (#1/#10/#25/#50/#100) of the strongest "
                          "servers for deads, merits and healed, and where our group sits. Renders its own message."),
         "input_schema": {"type": "object", "properties": {}}
     },
@@ -9424,7 +9477,7 @@ async def _ask_impl(ctx, *, query: str = None):
         "pace = scared to fight). If the server data isn't uploaded, say so and rate from the "
         "tracked data only.\n\n"
         "BENCHMARK — get_player_stats can include BENCHMARK lines comparing a member's deaths/power, "
-        "merits/power and healing to the top 100 lords across the 7 strongest servers for the SAME part "
+        "merits/power and healing to the top 100 lords across the strongest servers for the SAME part "
         "of the season. Top 100 is only about the top 2% of those lords, so showing up in it is elite and "
         "being under the cutoff is NOT bad — judge by how close they are (e.g. 70% of the #100 cutoff is "
         "still strong). Use it as the outside yardstick next to their rank on our own server; mention at "
@@ -10328,7 +10381,7 @@ async def scoreboard(ctx):
                 "title": "Group Scoreboard", "subtitle": f"{season_name}  ·  {start_date} → {latest}",
                 "rows": rows,
                 "footer": "Grade = average of deads pace vs the season requirement and merits/deads as % of power vs the "
-                          "#25 lord of the 7 strongest servers. S 90+, A 75+, B 60+, C 45+, D 30+, F below."})
+                          "#25 lord of the strongest servers. S 90+, A 75+, B 60+, C 45+, D 30+, F below."})
         except Exception as e:
             log_info(f"[SCOREBOARD] image failed: {type(e).__name__}: {e}")
             text = "\n".join(f"{i + 1}. {r['name']}: {r['grade']['letter'] if r['grade'] else '-'} "
