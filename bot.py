@@ -4824,7 +4824,14 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
         for field in ["kills_gain", "deads_gain", "healed_gain",
                       "gold_gathered", "wood_gathered", "ore_gathered", "mana_gathered",
                       "infantry_merits", "cavalry_merits", "mage_merits", "marksman_merits",
-                      "other_merits", "t45_healed", "t45_dead"]:
+                      "other_merits", "t45_healed", "t45_dead",
+                      # Added 2026-12-25: these never got the same day-shift recovery as the
+                      # fields above, so a single transient parse hiccup on the first fetch
+                      # (COS momentarily not rendering the T4/T5 Combat Stats / Advanced War
+                      # Stats block) permanently left Enemy Merits and the T4/T5 split off
+                      # !progress for that run, with nothing retrying it -- even though a
+                      # plain re-fetch of the same page a moment later had the data fine.
+                      "enemy_merits", "t4_dead", "t5_dead", "t4_healed", "t5_healed"]:
             if stats.get(field) is None:
                 needs_fix[field] = "missing"  # accept as soon as it's populated at all
 
@@ -4902,13 +4909,17 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
             return t - p if t and t > p else None
 
         def _adv_total(field):
-            val = _adv_int(stats_adv_today.get(field) if stats_adv_today else None)
-            if val:
-                return val
+            # NOTE (fixed 2026-12-25): this used to do `if val:` on the parsed int, which
+            # treats a genuine 0 (e.g. "T4 Units Dead: +0" for a day with no T4 losses) the
+            # same as "missing", silently replacing a true zero with a stale DB fallback
+            # value. Check presence on the raw string instead, so a real zero is kept.
+            raw = stats_adv_today.get(field) if stats_adv_today else None
+            if raw is not None:
+                return _adv_int(raw)
             # This field might be missing from the resolved row even though other fields
             # on it are fine — look past it for the most recent date that has it.
             fallback = db_get_latest_field_value(season_id, account_id, field)
-            return _adv_int(fallback) or None
+            return _adv_int(fallback) if fallback is not None else None
 
         # "Only 1 day of data" should reflect the actual reported date RANGE (start_date to
         # end_date_used) spanning less than a day — e.g. an account added today. The raw DB

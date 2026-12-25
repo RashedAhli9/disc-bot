@@ -311,7 +311,7 @@ def render_progress_card(d):
         enemy_m = d.get("enemy_merits")
         if enemy_m:
             enemy_n = _n(enemy_m)
-            pct = f"{enemy_n / total_m * 100:.1f}% of {_fmt(total_m)} total merits" if total_m else None
+            pct = f"{enemy_n / total_m * 100:.1f}% real merits" if total_m else None
             sub2 = f"{d['merits_pct']} of power" if d.get("merits_pct") else None
             c.tile(PAD + half + 16, y, half, th, "Enemy Merits", enemy_m.lstrip("+"), RED, pct, d.get("merits_rank"),
                    sub2=sub2, spark=d.get("merits_spark"))
