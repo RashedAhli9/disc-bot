@@ -383,6 +383,21 @@ class ProgressCard(unittest.TestCase):
             self.assertIsNone(bot.parse_avatar_url(self.page(url)), url)
         self.assertIsNone(bot.parse_avatar_url(None))
 
+    def test_white_frame_is_trimmed_but_art_is_not(self):
+        import card_render as cr
+        from PIL import Image
+        framed = Image.new("RGB", (220, 220), "white")
+        framed.paste((40, 20, 90), (28, 28, 192, 192))
+        buf = io.BytesIO()
+        framed.save(buf, "JPEG", quality=80)
+        out = cr._trim_white_frame(Image.open(buf))
+        w, h = out.size
+        for xy in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, 0), (0, h // 2)):
+            self.assertLess(max(out.getpixel(xy)), 130, xy)
+        full = Image.new("RGB", (220, 220), (40, 20, 90))
+        full.paste("white", (0, 0, 220, 60))              # art that is white only at the top
+        self.assertEqual(cr._trim_white_frame(full).size, (220, 220))
+
     def test_card_draws_with_missing_and_extreme_values(self):
         import card_render as cr
         for extra in ({}, {"avatar": b"not a picture"}, {"grade": {"letter": "S", "score": 95}, "single_day": True},

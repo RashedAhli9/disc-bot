@@ -247,6 +247,27 @@ def _n(raw):
 # ============================================================
 # PROGRESS CARD
 # ============================================================
+def _trim_white_frame(pic):
+    """Game profile pictures come with white padding around the art, which shows as a white ring in a
+    round frame. Cut the same amount off every side: the thinnest all-white margin, so art is never cut
+    just because it has some white near one edge."""
+    pic = pic.convert("RGBA")
+    flat = Image.new("RGBA", pic.size, (255, 255, 255, 255))
+    flat.alpha_composite(pic)
+    pic = flat.convert("RGB")
+    r, g, b = ImageChops.invert(pic).split()
+    ink = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v > 40 else 0)
+    box = ink.getbbox()
+    if not box:
+        return pic
+    w, h = pic.size
+    margin = min(box[0], box[1], w - box[2], h - box[3])
+    if margin < 2:
+        return pic
+    margin = min(margin + round(min(w, h) * 0.025), int(min(w, h) * 0.4))   # a bit more: soft JPEG edge
+    return pic.crop((margin, margin, w - margin, h - margin))
+
+
 class _WideCanvas(_Canvas):
     """The !progress canvas: its own width, plus soft gloss and glow. Effects are drawn on small
     local layers, never full-canvas ones, to keep memory low on Railway."""
@@ -361,7 +382,7 @@ class _WideCanvas(_Canvas):
                 pic = Image.open(io.BytesIO(data))
                 if max(pic.size) > 4096:
                     raise ValueError("picture too large")
-                pic = ImageOps.fit(pic.convert("RGB"), (size, size), Image.LANCZOS)
+                pic = ImageOps.fit(_trim_white_frame(pic), (size, size), Image.LANCZOS)
             except Exception:
                 pic = None
         if pic is not None:
