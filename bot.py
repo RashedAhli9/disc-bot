@@ -2381,7 +2381,7 @@ def db_set_server_pick(server_num):
     conn.commit()
     conn.close()
 
-RANK_STAT_FIELDS = ("current_power", "highest_power", "deaths", "total_merits", "infantry_merits", "cavalry_merits",
+RANK_STAT_FIELDS = ("current_power", "highest_power", "deaths", "total_merits", "enemy_merits", "infantry_merits", "cavalry_merits",
                     "marksman_merits", "mage_merits", "other_merits", "healing")
 
 
@@ -5192,7 +5192,7 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
 
         # Get rankings for all stats
         power_rank = await get_rankings_for_stat(ctx, "power_gain", start_date, end_date_used)
-        merits_rank = await get_rankings_for_stat(ctx, "merits", start_date, end_date_used)
+        merits_rank = get_merit_rankings(ctx)
         kills_rank = await get_rankings_for_stat(ctx, "kills_gain", start_date, end_date_used)
         deads_rank = await get_rankings_for_stat(ctx, "deads_gain", start_date, end_date_used)
         healed_rank = await get_rankings_for_stat(ctx, "healed_gain", start_date, end_date_used)
@@ -6233,6 +6233,7 @@ async def gains(ctx, param1: str = None, param2: str = None):
 
 LB_ACCENTS = {
     "deaths": card_render.RED, "deads": card_render.RED, "total_merits": card_render.YELLOW, "merits": card_render.YELLOW,
+    "enemy_merits": card_render.YELLOW,
     "healing": card_render.PURPLE, "healed": card_render.PURPLE, "infantry_merits": card_render.BLUE,
     "cavalry_merits": card_render.ORANGE, "mage_merits": card_render.PURPLE, "marksman_merits": card_render.GREEN,
     "current_power": card_render.GREEN, "highest_power": card_render.GREEN, "other_merits": card_render.TEAL,
@@ -6280,6 +6281,16 @@ def tier_split_text(stats, kind, start_date):
     if t4 is None and t5 is None:
         return None
     return f"T4 {_parse_stat_num_global(t4):,}  ·  T5 {_parse_stat_num_global(t5):,}"
+
+
+def ranked_merits(stats, start_date):
+    """The merits number players are ranked by: Enemy Merits (total merits also counts merit trading with
+    friendlies). Falls back to total merits when COS has no Enemy Merits for this player or season."""
+    if not stats:
+        return 0
+    if stats.get("enemy_merits") is not None and str(start_date) >= SPLIT_STATS_TRACKED_SINCE:
+        return _parse_stat_num_global(stats["enemy_merits"])
+    return _parse_stat_num_global(stats.get("merits"))
 
 
 def real_merits_text(stats, start_date):
@@ -6573,10 +6584,11 @@ async def topmerits(ctx, season_name: str = None):
                 if stats:
                     lord_name = stats.get("lord_name", lord["name"])
                     sub = real_merits_text(stats, start_date)
+                    if stats.get("enemy_merits") is None and str(start_date) >= SPLIT_STATS_TRACKED_SINCE:
+                        sub = "Total Merits"   # no enemy figure from COS for this player
                     if stats.get("merits"):
-                        merits_str = stats["merits"]
-                        merits_clean = merits_str.replace(",", "").replace("+", "")
-                        merits_num = abs(int(merits_clean)) if merits_clean.lstrip("-").isdigit() else 0
+                        merits_num = ranked_merits(stats, start_date)
+                        merits_str = f"+{merits_num:,}"
             
             if result and not isinstance(result, Exception) and result[0] and merits_not_reset(result[0]):
                 skipped.append(lord_name)
@@ -6597,7 +6609,10 @@ async def topmerits(ctx, season_name: str = None):
     await send_lb_card(ctx, output, title="Top Merits", subtitle=lb_subtitle(season_name_display, start_date, actual_end_date),
                        rows=[{"aid": l["aid"], "name": l["name"], "val": l["merits"], "sub": l.get("sub")} for l in leaderboard],
                        accent=LB_ACCENTS["merits"], group=True,
-                       footer=(f"Not Ranked (Merits Didn't Reset, Not In This KvK): {', '.join(skipped)}" if skipped else None))
+                       footer="  ·  ".join(x for x in (
+                           "Ranked By Enemy Merits" if any("Real" in (l.get("sub") or "") for l in leaderboard) else None,
+                           f"Not Ranked (Merits Didn't Reset, Not In This KvK): {', '.join(skipped)}" if skipped else None)
+                           if x) or None)
 
 
 
@@ -10279,6 +10294,34 @@ async def get_rankings_for_stat(ctx, stat_key, start_date, end_date):
         return {}
 
 
+def get_merit_rankings(ctx):
+    """{account_id: (rank, total)} for the current season, by the same rules as !topmerits."""
+    season = db_get_current_season()
+    if not season:
+        return {}
+    season_id, _name, start_date, _created = season
+    accounts = {str(l["account_id"]) for l in get_all_lords_from_guild(ctx.guild)}
+    fields = ("merits", "enemy_merits", "kills_gain", "deads_gain", "healed_gain")
+    scored = []
+    try:
+        conn = db_connect(DB_PROGRESS)
+        try:
+            for aid in accounts:
+                row = conn.execute(
+                    f"SELECT {', '.join(fields)} FROM season_progress WHERE season_id = ? AND account_id = ? "
+                    "AND merits IS NOT NULL ORDER BY data_date DESC LIMIT 1", (season_id, aid)).fetchone()
+                stats = dict(zip(fields, row)) if row else None
+                if stats and not merits_not_reset(stats):
+                    scored.append((ranked_merits(stats, start_date), aid))
+        finally:
+            conn.close()
+    except Exception as e:
+        log_error(f"[MERIT RANKINGS] {type(e).__name__}: {e}")
+        return {}
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return {aid: (i + 1, len(scored)) for i, (_v, aid) in enumerate(scored)}
+
+
 async def get_account_id_from_input(ctx, user_input):
     """Helper function to resolve username or account ID to account ID"""
     # If no input, use author's own account ID from role
@@ -13489,6 +13532,10 @@ async def _server_leaderboard(ctx, server_num, stat_field, emoji, label, top_n=2
     if not lords:
         return await ctx.send(f"❌ No data for S#{picked}. Use `!serverupdate` to upload the Excel file.")
 
+    # Merits are ranked by Enemy Merits; an Excel from before that column existed has none, so use the total
+    if stat_field == "total_merits" and any(l.get("enemy_merits") for l in lords):
+        stat_field = "enemy_merits"
+
     scope_label = label
     if group_only:
         tracked_ids = {l["account_id"] for l in get_all_lords_from_guild(ctx.guild)}
@@ -13539,7 +13586,9 @@ async def _server_leaderboard(ctx, server_num, stat_field, emoji, label, top_n=2
                        subtitle=server_lb_subtitle(picked, _sd, _ed), layout="stop",
                        rows=scored, accent=LB_ACCENTS.get(stat_field, card_render.BLUE), group=group_only,
                        skip_zero=True, max_rows=top_n,
-                       footer="▲▼ Places Moved Since The Last Update" if _arrows else None,
+                       footer="  ·  ".join(x for x in ("Ranked By Enemy Merits" if stat_field == "enemy_merits" else None,
+                                                       "▲▼ Places Moved Since The Last Update" if _arrows else None)
+                                           if x) or None,
                        level_fn=(lambda r: _deads_level(r["val"], r.get("hp"), None, _ed)) if stat_field == "deaths" else None)
 
 

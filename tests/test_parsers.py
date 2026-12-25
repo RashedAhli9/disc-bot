@@ -426,6 +426,13 @@ class LeaderboardCards(unittest.TestCase):
         self.assertIsNone(bot.tier_split_text(stats, "healed", "2026-12-11"))
         self.assertIsNone(bot.real_merits_text(stats, "2026-01-01"))   # before COS tracked enemy merits
 
+    def test_merits_rank_by_enemy_merits(self):
+        trader, fighter = {"merits": "+9,000", "enemy_merits": "+1,000"}, {"merits": "+5,000", "enemy_merits": "+5,000"}
+        self.assertLess(bot.ranked_merits(trader, "2026-12-11"), bot.ranked_merits(fighter, "2026-12-11"))
+        self.assertEqual(bot.ranked_merits(trader, "2026-01-01"), 9000)
+        self.assertEqual(bot.ranked_merits({"merits": "+7", "enemy_merits": None}, "2026-12-11"), 7)
+        self.assertEqual(bot.ranked_merits({"merits": "+7", "enemy_merits": "+0"}, "2026-12-11"), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
