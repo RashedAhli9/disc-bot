@@ -248,24 +248,40 @@ def _n(raw):
 # PROGRESS CARD
 # ============================================================
 def _trim_white_frame(pic):
-    """Game profile pictures come with white padding around the art, which shows as a white ring in a
-    round frame. Cut the same amount off every side: the thinnest all-white margin, so art is never cut
-    just because it has some white near one edge."""
+    """Game profile pictures come with white bars around the art, which show as white patches in a round
+    frame. The bars differ per side (some pictures have them only left and right, or on one side), so each
+    side is trimmed on its own. A side is only trimmed when the art behind it starts with a hard edge:
+    a logo drawn on a white background keeps its space."""
     pic = pic.convert("RGBA")
     flat = Image.new("RGBA", pic.size, (255, 255, 255, 255))
     flat.alpha_composite(pic)
     pic = flat.convert("RGB")
     r, g, b = ImageChops.invert(pic).split()
     ink = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v > 40 else 0)
-    box = ink.getbbox()
-    if not box:
-        return pic
-    w, h = pic.size
-    margin = min(box[0], box[1], w - box[2], h - box[3])
-    if margin < 2:
-        return pic
-    margin = min(margin + round(min(w, h) * 0.025), int(min(w, h) * 0.4))   # a bit more: soft JPEG edge
-    return pic.crop((margin, margin, w - margin, h - margin))
+    left, top, right, bottom = 0, 0, *pic.size
+    smallest = min(pic.size) * 0.3
+
+    def bar(line):
+        """How many entries at the start of `line` (share of non-white, 0-255) are a white bar."""
+        n = 0
+        while n < len(line) and line[n] < 10:          # under 4% non-white: allows JPEG specks
+            n += 1
+        soft = max(2, len(line) // 60)                  # the art's edge is blurred by JPEG
+        behind = line[n + soft:n + 3 * soft]
+        if not n or not behind or sum(behind) / len(behind) < 90:
+            return 0
+        return n + soft
+
+    for _ in range(3):          # trimming one side changes the shares on the others
+        w, h = right - left, bottom - top
+        part = ink.crop((left, top, right, bottom))
+        cols = part.resize((w, 1), Image.BOX).tobytes()
+        rows = part.resize((1, h), Image.BOX).tobytes()
+        a, b_, c, d = bar(cols), bar(cols[::-1]), bar(rows), bar(rows[::-1])
+        if w - a - b_ < smallest or h - c - d < smallest or not (a or b_ or c or d):
+            break
+        left, right, top, bottom = left + a, right - b_, top + c, bottom - d
+    return pic.crop((left, top, right, bottom))
 
 
 class _WideCanvas(_Canvas):

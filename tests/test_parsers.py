@@ -383,20 +383,28 @@ class ProgressCard(unittest.TestCase):
             self.assertIsNone(bot.parse_avatar_url(self.page(url)), url)
         self.assertIsNone(bot.parse_avatar_url(None))
 
-    def test_white_frame_is_trimmed_but_art_is_not(self):
+    def test_white_bars_are_trimmed_per_side(self):
         import card_render as cr
-        from PIL import Image
-        framed = Image.new("RGB", (220, 220), "white")
-        framed.paste((40, 20, 90), (28, 28, 192, 192))
-        buf = io.BytesIO()
-        framed.save(buf, "JPEG", quality=80)
-        out = cr._trim_white_frame(Image.open(buf))
-        w, h = out.size
-        for xy in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, 0), (0, h // 2)):
-            self.assertLess(max(out.getpixel(xy)), 130, xy)
-        full = Image.new("RGB", (220, 220), (40, 20, 90))
-        full.paste("white", (0, 0, 220, 60))              # art that is white only at the top
-        self.assertEqual(cr._trim_white_frame(full).size, (220, 220))
+        from PIL import Image, ImageDraw
+        for box in ((28, 28, 192, 192), (40, 0, 180, 220), (0, 35, 220, 185), (30, 25, 190, 220), (24, 0, 220, 220),
+                    (50, 10, 165, 220)):
+            for ink in ((40, 20, 90), (5, 5, 5), (240, 180, 200)):
+                im = Image.new("RGB", (220, 220), "white")
+                im.paste(ink, box)
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=75)
+                out = cr._trim_white_frame(Image.open(buf))
+                w, h = out.size
+                edges = [out.getpixel(p) for p in ((0, h // 2), (w - 1, h // 2), (w // 2, 0), (w // 2, h - 1))]
+                for e in edges:
+                    self.assertLess(max(abs(e[k] - ink[k]) for k in range(3)), 40, (box, ink, edges))
+                self.assertGreater(w * h, 0.8 * (box[2] - box[0]) * (box[3] - box[1]), (box, ink))
+        plain = Image.new("RGB", (220, 220), (40, 20, 90))
+        self.assertEqual(cr._trim_white_frame(plain).size, (220, 220))
+        logo = Image.new("RGB", (220, 220), "white")
+        ImageDraw.Draw(logo).ellipse((40, 40, 180, 180), fill=(200, 0, 0))
+        self.assertEqual(cr._trim_white_frame(logo).size, (220, 220))
+        self.assertEqual(cr._trim_white_frame(Image.new("RGB", (220, 220), "white")).size, (220, 220))
 
     def test_card_draws_with_missing_and_extreme_values(self):
         import card_render as cr
@@ -418,6 +426,13 @@ class LeaderboardCards(unittest.TestCase):
                 png = cr.render_leaderboard_card(dict(layout=layout, title="T", subtitle="S", rows=rows, group=True,
                                                       legend=True, me_row=dict(rank=300, val=5), footer="word " * 80))
                 self.assertTrue(png.read(8).startswith(b"\x89PNG"), (layout, n))
+
+    def test_board_date_ignores_inactive_players(self):
+        active, idle = {"lord_name": "A", "merits": "+5"}, {"merits": "+0"}
+        got = bot.latest_end_date([(active, "2026-12-25"), ValueError("x"), None, (None, "2026-12-25"), (active, "2026-12-24"),
+                                   (idle, "2026-12-21")], "2026-12-20")
+        self.assertEqual(got, "2026-12-25")
+        self.assertEqual(bot.latest_end_date([], "2026-12-20"), "2026-12-20")
 
     def test_small_texts(self):
         stats = {"merits": "+1,000", "enemy_merits": "+972", "t4_dead": "+0", "t5_dead": "+52,358"}

@@ -6268,6 +6268,13 @@ def server_lb_subtitle(server_num, start_date, end_date):
     return "  ·  ".join(x for x in (f"Server {server_num}", dates) if x)
 
 
+def latest_end_date(results, default):
+    """Newest day any player's numbers go up to. Players with no activity fall back to older days, so
+    a single player's date can't stand for the whole board. results = fetch_stats_with_fallback() outcomes."""
+    dates = [r[1] for r in results if isinstance(r, tuple) and r[0] and not is_stats_empty(r[0]) and r[1]]
+    return max(dates) if dates else default
+
+
 def split_label(split):
     """'T4 1,000  -  T5 2,000' from a (t4, t5) pair, or None."""
     return f"T4 {split[0]:,}  ·  T5 {split[1]:,}" if split else None
@@ -6372,7 +6379,7 @@ async def topmana(ctx, season_name: str = None):
     results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
     
     leaderboard = []
-    actual_end_date = today
+    actual_end_date = latest_end_date(results, today)
     
     for lord, result in zip(lords, results):
         try:
@@ -6383,7 +6390,6 @@ async def topmana(ctx, season_name: str = None):
             
             if result and not isinstance(result, Exception):
                 stats, end_date_used = result
-                actual_end_date = end_date_used
                 
                 if stats:
                     lord_name = stats.get("lord_name", lord["name"])
@@ -6465,7 +6471,7 @@ async def topdeaths(ctx, season_name: str = None):
     results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
     
     leaderboard = []
-    actual_end_date = today
+    actual_end_date = latest_end_date(results, today)
     
     for lord, result in zip(lords, results):
         try:
@@ -6477,7 +6483,6 @@ async def topdeaths(ctx, season_name: str = None):
             
             if result and not isinstance(result, Exception):
                 stats, end_date_used = result
-                actual_end_date = end_date_used
                 
                 if stats:
                     lord_name = stats.get("lord_name", lord["name"])
@@ -6569,7 +6574,7 @@ async def topmerits(ctx, season_name: str = None):
     
     leaderboard = []
     skipped = []  # members whose merits never reset (not in this KvK)
-    actual_end_date = today
+    actual_end_date = latest_end_date(results, today)
     
     for lord, result in zip(lords, results):
         try:
@@ -6580,7 +6585,6 @@ async def topmerits(ctx, season_name: str = None):
             
             if result and not isinstance(result, Exception):
                 stats, end_date_used = result
-                actual_end_date = end_date_used
                 if stats:
                     lord_name = stats.get("lord_name", lord["name"])
                     sub = real_merits_text(stats, start_date)
@@ -10182,7 +10186,7 @@ async def rss_leaderboard(ctx, season_name: str = None):
     results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
     
     leaderboard = []
-    actual_end_date = today
+    actual_end_date = latest_end_date(results, today)
     
     for lord, result in zip(lords, results):
         try:
@@ -10191,7 +10195,6 @@ async def rss_leaderboard(ctx, season_name: str = None):
             
             if result and not isinstance(result, Exception):
                 stats, end_date_used = result
-                actual_end_date = end_date_used
                 if stats:
                     lord_name = stats.get("lord_name", lord["name"])
                     
