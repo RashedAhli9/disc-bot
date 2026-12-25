@@ -408,5 +408,24 @@ class ProgressCard(unittest.TestCase):
             self.assertTrue(png.read(8).startswith(b"\x89PNG"), extra)
 
 
+class LeaderboardCards(unittest.TestCase):
+    def test_every_size_draws(self):
+        import card_render as cr
+        for layout in ("top", "stop"):
+            for n in (1, 2, 3, 25, 50):
+                rows = [dict(name="Name " * 12, val=max(0, 10 ** 10 - i * 10 ** 9), delta=i - 2, level="mid", me=i == 1,
+                             sub="T4 1  \u00b7  T5 2", avatar=b"junk") for i in range(n)]
+                png = cr.render_leaderboard_card(dict(layout=layout, title="T", subtitle="S", rows=rows, group=True,
+                                                      legend=True, me_row=dict(rank=300, val=5), footer="word " * 80))
+                self.assertTrue(png.read(8).startswith(b"\x89PNG"), (layout, n))
+
+    def test_small_texts(self):
+        stats = {"merits": "+1,000", "enemy_merits": "+972", "t4_dead": "+0", "t5_dead": "+52,358"}
+        self.assertEqual(bot.real_merits_text(stats, "2026-12-11"), "97.2% Real Merits")
+        self.assertEqual(bot.tier_split_text(stats, "dead", "2026-12-11"), "T4 0  \u00b7  T5 52,358")
+        self.assertIsNone(bot.tier_split_text(stats, "healed", "2026-12-11"))
+        self.assertIsNone(bot.real_merits_text(stats, "2026-01-01"))   # before COS tracked enemy merits
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

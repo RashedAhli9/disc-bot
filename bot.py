@@ -364,9 +364,68 @@ def parse_avatar_url(html):
     return None
 
 
+def remember_avatar(account_id, html):
+    """Note the picture link from a profile page we opened anyway, so !top* needs no extra page loads.
+    Kept in the database too, because the bot restarts on every deploy."""
+    url = parse_avatar_url(html)
+    aid = str(account_id)
+    if not url or _avatar_urls.get(aid) == url:
+        return
+    _avatar_urls[aid] = url
+    try:
+        conn = db_connect(DB_PROGRESS)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS lord_avatars (account_id TEXT PRIMARY KEY, url TEXT NOT NULL)")
+            conn.execute("INSERT OR REPLACE INTO lord_avatars (account_id, url) VALUES (?, ?)", (aid, url))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        log_info(f"[AVATAR] couldn't save the link for {aid}: {type(e).__name__}: {e}")
+
+
+def avatar_url(account_id):
+    """Known picture link for an account, or None."""
+    aid = str(account_id)
+    if aid not in _avatar_urls:
+        try:
+            conn = db_connect(DB_PROGRESS)
+            try:
+                row = conn.execute("SELECT url FROM lord_avatars WHERE account_id = ?", (aid,)).fetchone()
+            finally:
+                conn.close()
+            if row:
+                _avatar_urls[aid] = row[0]
+        except Exception:
+            pass   # table not created yet
+    return _avatar_urls.get(aid)
+
+
+async def attach_avatars(rows):
+    """Put picture bytes on leaderboard rows. Links we've never seen are read from the profile page, a few
+    at a time; anything slow or missing is left out and that row shows the first letter of the name."""
+    gate = asyncio.Semaphore(5)
+
+    async def one(r):
+        if not r.get("aid"):
+            return
+        async with gate:
+            if not avatar_url(r["aid"]):
+                await fetch_alliance_tag(r["aid"])
+            r["avatar"] = await fetch_avatar(r["aid"])
+
+    tasks = [asyncio.create_task(one(r)) for r in rows]
+    if not tasks:
+        return
+    _done, late = await asyncio.wait(tasks, timeout=12)
+    for t in late:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def fetch_avatar(account_id):
-    """Picture bytes for !progress, or None (the card then shows the first letter of the name)."""
-    url = _avatar_urls.get(str(account_id))
+    """Picture bytes for a player, or None (the card then shows the first letter of the name)."""
+    url = avatar_url(account_id)
     if not url:
         return None
     if url in _avatar_cache:
@@ -408,7 +467,7 @@ async def fetch_alliance_tag(account_id):
         async with session.get(url, allow_redirects=True) as resp:
             if resp.status == 200:
                 html = await resp.text()
-                _avatar_urls[str(account_id)] = parse_avatar_url(html)
+                remember_avatar(account_id, html)
 
                 # Extract alliance tag from <h2 class="higher-value">[TAG]</h2>
                 # (tolerant of attribute order / whitespace / nested tags)
@@ -3276,6 +3335,7 @@ async def fetch_stats_for_account(account_id, start_date, end_date, skip_cache=F
                 html = await resp.text()
                 log_info(f"[CALLOFSTATS] Fetch successful ({len(html)} bytes)")
                 stats = parse_stats(html)
+                remember_avatar(account_id, html)
                 
                 # Only cache if result has real data (don't cache all-zero responses)
                 if stats and not skip_cache:
@@ -6193,10 +6253,51 @@ def _deads_level(deaths, highest_power, start_date, end_date):
         return None
 
 
+def lb_subtitle(season_name, start_date, end_date, *extra):
+    """'Season nvr3  -  11 Dec - 25 Dec' line for !top* cards."""
+    name = str(season_name or "").strip()
+    if name and not name.lower().startswith("season"):
+        name = f"Season {name}"
+    return "  ·  ".join(x for x in (name, card_render.date_span(start_date, end_date), *extra) if x)
+
+
+def server_lb_subtitle(server_num, start_date, end_date):
+    """'Server 375  -  11 Dec - 24 Dec' line for !stop* cards."""
+    dates = card_render.date_span(start_date, end_date) if start_date and end_date else ""
+    return "  ·  ".join(x for x in (f"Server {server_num}", dates) if x)
+
+
+def split_label(split):
+    """'T4 1,000  -  T5 2,000' from a (t4, t5) pair, or None."""
+    return f"T4 {split[0]:,}  ·  T5 {split[1]:,}" if split else None
+
+
+def tier_split_text(stats, kind, start_date):
+    """'T4 1,000  -  T5 2,000' from a stats dict (kind = 'dead' or 'healed'), or None when COS has no split."""
+    if not stats or str(start_date) < SPLIT_STATS_TRACKED_SINCE:
+        return None
+    t4, t5 = stats.get(f"t4_{kind}"), stats.get(f"t5_{kind}")
+    if t4 is None and t5 is None:
+        return None
+    return f"T4 {_parse_stat_num_global(t4):,}  ·  T5 {_parse_stat_num_global(t5):,}"
+
+
+def real_merits_text(stats, start_date):
+    """'97.2% Real Merits': the share earned against enemies, or None when unknown."""
+    if not stats or stats.get("enemy_merits") is None or str(start_date) < SPLIT_STATS_TRACKED_SINCE:
+        return None
+    total = _parse_stat_num_global(stats.get("merits"))
+    if not total:
+        return None
+    share = f"{_parse_stat_num_global(stats['enemy_merits']) / total * 100:.1f}"
+    return f"{share[:-2] if share.endswith('.0') else share}% Real Merits"
+
+
 async def send_lb_card(ctx, fallback, *, title, subtitle, rows, accent, footer=None, group=False,
-                       skip_zero=False, max_rows=25, level_fn=None, prefix="+"):
-    """Send a leaderboard as an image (list style) so everyone can see it. rows = [{name, val, aid?}] sorted
-    high->low. If the image can't be drawn, sends `fallback` (the old text version) instead."""
+                       skip_zero=False, max_rows=25, level_fn=None, layout="top"):
+    """Send a leaderboard as an image so everyone can see it. rows = [{name, val, aid?, sub?}] sorted
+    high->low. layout "top" = one list with profile pictures (the group), "stop" = two compact columns
+    (the server). If the image can't be drawn, sends `fallback` (the old text version) instead."""
     try:
         my_aid = _member_account_id(ctx.author)
         ranked = []
@@ -6205,21 +6306,22 @@ async def send_lb_card(ctx, fallback, *, title, subtitle, rows, accent, footer=N
                 continue
             rr = dict(r)
             rr["rank"] = len(ranked) + 1
-            rr["me"] = bool(my_aid and r.get("aid") == my_aid)
+            rr["me"] = bool(my_aid and str(r.get("aid")) == str(my_aid))
             if level_fn:
                 rr["level"] = level_fn(rr)
             ranked.append(rr)
         if not ranked:
             raise ValueError("no rows")
         shown = ranked[:max_rows]
-        me_row = None
-        if not any(r["me"] for r in shown):
-            mine = next((r for r in ranked if r["me"]), None)
-            if mine:
-                me_row = {"rank": mine["rank"], "name": mine["name"], "val": mine["val"]}
+        mine = next((r for r in ranked if r["me"]), None)
+        if layout == "stop":
+            subtitle = f"{subtitle}  ·  Top {len(shown)}"
+        else:
+            await attach_avatars(shown)
         png = await asyncio.to_thread(card_render.render_leaderboard_card, {
-            "title": title, "subtitle": subtitle, "accent": accent, "group": group,
-            "rows": shown, "me_row": me_row, "footer": footer, "unit_prefix": prefix})
+            "layout": layout, "title": title, "subtitle": subtitle, "accent": accent, "group": group,
+            "rows": shown, "me_row": {"rank": mine["rank"], "val": mine["val"]} if mine else None,
+            "legend": bool(level_fn), "footer": footer})
         await ctx.send(file=discord.File(png, filename="leaderboard.png"))
     except Exception as e:
         log_info(f"[LEADERBOARD] image failed, using text: {type(e).__name__}: {e}")
@@ -6314,7 +6416,7 @@ async def topmana(ctx, season_name: str = None):
         output += f"{medal} {lord['name']}: {lord['mana_str']}\n"
     
     output += f"📅 {start_date} → {actual_end_date}```"
-    await send_lb_card(ctx, output, title="Top Mana Gathered", subtitle=f"{season_name_display}  ·  {start_date} → {actual_end_date}",
+    await send_lb_card(ctx, output, title="Top Mana Gathered", subtitle=lb_subtitle(season_name_display, start_date, actual_end_date),
                        rows=[{"aid": l["aid"], "name": l["name"], "val": l["mana"]} for l in leaderboard],
                        accent=LB_ACCENTS["mana"], group=True)
 
@@ -6360,6 +6462,7 @@ async def topdeaths(ctx, season_name: str = None):
             lord_name = "Unknown"
             deaths_str = "+0"
             deaths_num = 0
+            sub = None
             
             if result and not isinstance(result, Exception):
                 stats, end_date_used = result
@@ -6367,6 +6470,7 @@ async def topdeaths(ctx, season_name: str = None):
                 
                 if stats:
                     lord_name = stats.get("lord_name", lord["name"])
+                    sub = tier_split_text(stats, "dead", start_date)
                     
                     # Get deads_gain if it exists (use abs() to handle negative values)
                     if stats.get("deads_gain"):
@@ -6384,7 +6488,7 @@ async def topdeaths(ctx, season_name: str = None):
             
             leaderboard.append({
                 "aid": lord["account_id"], "name": lord_name,
-                "deaths": deaths_num,
+                "deaths": deaths_num, "sub": sub,
                 "deaths_str": deaths_str
             })
         except Exception as e:
@@ -6407,10 +6511,9 @@ async def topdeaths(ctx, season_name: str = None):
         output += f"{medal} {lord['name']}: {lord['deaths_str']}\n"
     
     output += f"📅 {start_date} → {actual_end_date}```"
-    await send_lb_card(ctx, output, title="Most Deads", subtitle=f"{season_name_display}  ·  {start_date} → {actual_end_date}",
-                       rows=[{"aid": l["aid"], "name": l["name"], "val": l["deaths"]} for l in leaderboard],
+    await send_lb_card(ctx, output, title="Most Deads", subtitle=lb_subtitle(season_name_display, start_date, actual_end_date),
+                       rows=[{"aid": l["aid"], "name": l["name"], "val": l["deaths"], "sub": l.get("sub")} for l in leaderboard],
                        accent=LB_ACCENTS["deads"], group=True,
-                       footer="Bar color: green = requirement met, yellow = on pace, red = behind",
                        level_fn=lambda r: _deads_level(r["val"], db_get_latest_field_value(season_id, r.get("aid"), "highest_power") if r.get("aid") else None, start_date, actual_end_date))
 
 
@@ -6462,12 +6565,14 @@ async def topmerits(ctx, season_name: str = None):
             lord_name = "Unknown"
             merits_str = "+0"
             merits_num = 0
+            sub = None
             
             if result and not isinstance(result, Exception):
                 stats, end_date_used = result
                 actual_end_date = end_date_used
                 if stats:
                     lord_name = stats.get("lord_name", lord["name"])
+                    sub = real_merits_text(stats, start_date)
                     if stats.get("merits"):
                         merits_str = stats["merits"]
                         merits_clean = merits_str.replace(",", "").replace("+", "")
@@ -6476,7 +6581,7 @@ async def topmerits(ctx, season_name: str = None):
             if result and not isinstance(result, Exception) and result[0] and merits_not_reset(result[0]):
                 skipped.append(lord_name)
                 continue
-            leaderboard.append({"aid": lord["account_id"], "name": lord_name, "merits": merits_num, "merits_str": merits_str})
+            leaderboard.append({"aid": lord["account_id"], "name": lord_name, "merits": merits_num, "merits_str": merits_str, "sub": sub})
         except Exception as e:
             log_info(f"[TOPMERITS ERROR] {lord.get('account_id')}: {e}")
             leaderboard.append({"aid": lord["account_id"], "name": lord["name"], "merits": 0, "merits_str": "+0"})
@@ -6489,10 +6594,10 @@ async def topmerits(ctx, season_name: str = None):
         medal = medals[i] if i < 3 else f"{i+1}."
         output += f"{medal} {lord['name']}: {lord['merits_str']}\n"
     output += f"📅 {start_date} → {actual_end_date}```"
-    await send_lb_card(ctx, output, title="Top Merits", subtitle=f"{season_name_display}  ·  {start_date} → {actual_end_date}",
-                       rows=[{"aid": l["aid"], "name": l["name"], "val": l["merits"]} for l in leaderboard],
+    await send_lb_card(ctx, output, title="Top Merits", subtitle=lb_subtitle(season_name_display, start_date, actual_end_date),
+                       rows=[{"aid": l["aid"], "name": l["name"], "val": l["merits"], "sub": l.get("sub")} for l in leaderboard],
                        accent=LB_ACCENTS["merits"], group=True,
-                       footer=(f"Not ranked (merits didn't reset, not in this KvK): {', '.join(skipped)}" if skipped else None))
+                       footer=(f"Not Ranked (Merits Didn't Reset, Not In This KvK): {', '.join(skipped)}" if skipped else None))
 
 
 
@@ -6603,6 +6708,7 @@ async def _top_adv_merit(ctx, season_name, field, emoji, label, tag):
         header_note = "up to date" if is_up_to_date else "COS hasn't released today's yet"
     else:
         header_note = "final"
+    card_note = {"up to date": "Up To Date", "final": "Final"}.get(header_note, "Today's Numbers Aren't Out Yet")
 
     medals = ["🥇", "🥈", "🥉"]
     output = f"```{emoji} Top {label} — {season_name_display} (data from {data_as_of}, {header_note})\n"
@@ -6612,7 +6718,7 @@ async def _top_adv_merit(ctx, season_name, field, emoji, label, tag):
         gain_str  = f" (+{lord['gain']:,} today)" if lord["gain"] > 0 else ""
         output += f"{medal} {lord['name']}: {total_str}{gain_str}\n"
     output += f"📅 {start_date} → {data_as_of}```"
-    await send_lb_card(ctx, output, title=f"Top {label}", subtitle=f"{season_name_display}  ·  {start_date} → {data_as_of}  ·  {header_note}",
+    await send_lb_card(ctx, output, title=f"Top {label}", subtitle=lb_subtitle(season_name_display, start_date, data_as_of, card_note),
                        rows=[{"aid": l["aid"], "name": l["name"], "val": l["val"]} for l in leaderboard],
                        accent=LB_ACCENTS.get(field, card_render.BLUE), group=True)
 
@@ -6652,29 +6758,42 @@ def _parse_stat_num_global(s):
 
 async def _resolve_t45_healed_for_lord(season_id, account_id, start_date, today):
     """
-    Resolve T4/T5 Units Rss Healed for one lord, trying today/yesterday/day-before —
-    same delay-handling approach used in !progress. Checks DB first, live-fetches only
-    if needed. Returns (lord_name_or_None, int_value).
+    Resolve T4/T5 healed for one lord, trying today/yesterday/day-before — same delay-handling
+    approach used in !progress. Checks DB first, live-fetches only if needed (including once for rows
+    saved before the T4/T5 split was stored). Returns (lord_name_or_None, total, (t4, t5) or None).
     """
-    candidates = [
-        today,
-        (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d"),
-        (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=2)).strftime("%Y-%m-%d"),
-    ]
-    for candidate in candidates:
+    def real(snap):
+        return bool(snap and snap.get("t45_healed") and snap["t45_healed"] not in ("+0", "-0", "0"))
+
+    has_split = str(start_date) >= SPLIT_STATS_TRACKED_SINCE
+
+    def pack(snap):
+        split = None
+        if has_split and (snap.get("t4_healed") is not None or snap.get("t5_healed") is not None):
+            split = (_parse_stat_num_global(snap.get("t4_healed")), _parse_stat_num_global(snap.get("t5_healed")))
+        return snap.get("lord_name"), _parse_stat_num_global(snap["t45_healed"]), split
+
+    for back in range(3):
+        candidate = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=back)).strftime("%Y-%m-%d")
         db_snap = db_get_season_progress(season_id, account_id, candidate)
-        if db_snap and db_snap.get("t45_healed") and db_snap["t45_healed"] not in ("+0", "-0", "0"):
-            return db_snap.get("lord_name"), _parse_stat_num_global(db_snap["t45_healed"])
+        if real(db_snap) and (not has_split or db_snap.get("t5_healed") is not None):
+            return pack(db_snap)
 
+        live_snap = None
         try:
-            live_snap, _ = await fetch_stats_with_fallback(account_id, start_date, candidate)
-        except Exception:
-            live_snap = None
-        if live_snap and live_snap.get("t45_healed") and live_snap["t45_healed"] not in ("+0", "-0", "0"):
-            db_save_advanced_stats(season_id, account_id, candidate, live_snap)
-            return live_snap.get("lord_name"), _parse_stat_num_global(live_snap["t45_healed"])
+            if real(db_snap):   # only the split is missing: same dates, or it wouldn't add up
+                live_snap, used = await fetch_stats_for_account(account_id, start_date, candidate, skip_cache=True), candidate
+            else:
+                live_snap, used = await fetch_stats_with_fallback(account_id, start_date, candidate)
+        except Exception as e:
+            log_info(f"[HEALED] {account_id} @ {candidate}: {type(e).__name__}: {e}")
+        if real(live_snap):
+            db_save_season_progress(season_id, account_id, live_snap.get("lord_name") or str(account_id), live_snap, used)
+            return pack(live_snap)
+        if real(db_snap):
+            return pack(db_snap)
 
-    return None, 0
+    return None, 0, None
 
 
 @bot.command(name="topheal")
@@ -6710,14 +6829,14 @@ async def topheal(ctx, season_name: str = None):
     leaderboard = []
     for lord, result in zip(lords, results):
         lord_name = lord["name"]
-        healed_num = 0
+        healed_num, split = 0, None
         try:
             if result and not isinstance(result, Exception):
-                resolved_name, healed_num = result
+                resolved_name, healed_num, split = result
                 lord_name = resolved_name or lord["name"]
         except Exception as e:
             log_info(f"[TOPHEAL ERROR] {lord['account_id']}: {e}")
-        leaderboard.append({"aid": lord["account_id"], "name": lord_name, "val": healed_num})
+        leaderboard.append({"aid": lord["account_id"], "name": lord_name, "val": healed_num, "split": split})
 
     leaderboard.sort(key=lambda x: x["val"], reverse=True)
 
@@ -6727,14 +6846,14 @@ async def topheal(ctx, season_name: str = None):
         medal = medals[i] if i < 3 else f"{i+1}."
         output += f"{medal} {lord['name']}: +{lord['val']:,}\n"
     output += f"📅 {start_date} → {today}```"
-    await send_lb_card(ctx, output, title="Top T4/T5 Healed", subtitle=f"{season_name_display}  ·  {start_date} → {today}",
-                       rows=[{"aid": l["aid"], "name": l["name"], "val": l["val"]} for l in leaderboard],
+    await send_lb_card(ctx, output, title="Top T4/T5 Healed", subtitle=lb_subtitle(season_name_display, start_date, today),
+                       rows=[{"aid": l["aid"], "name": l["name"], "val": l["val"], "sub": split_label(l["split"])} for l in leaderboard],
                        accent=LB_ACCENTS["healed"], group=True)
 
 
 @bot.command(name="topspent")
 async def topspent(ctx, season_name: str = None):
-    """Leaderboard for estimated mana spent (T4/T5 Healed × 80, assuming it's all T5 — real per-unit rate, but guild data has no T4/T5 split). Usage: !topspent (current) or !topspent sos1"""
+    """Leaderboard for mana spent on healing: T4 healed and T5 healed, each at its own rate. Usage: !topspent (current) or !topspent sos1"""
 
     if season_name:
         season = resolve_season_input(season_name)
@@ -6765,27 +6884,32 @@ async def topspent(ctx, season_name: str = None):
     leaderboard = []
     for lord, result in zip(lords, results):
         lord_name = lord["name"]
-        healed_num = 0
+        healed_num, split = 0, None
         try:
             if result and not isinstance(result, Exception):
-                resolved_name, healed_num = result
+                resolved_name, healed_num, split = result
                 lord_name = resolved_name or lord["name"]
         except Exception as e:
             log_info(f"[TOPMANASPENT ERROR] {lord['account_id']}: {e}")
-        leaderboard.append({"aid": lord["account_id"], "name": lord_name, "val": healed_num * mana_per_t5()})
+        leaderboard.append({"aid": lord["account_id"], "name": lord_name, "split": split,
+                            "val": split[0] * mana_per_t4() + split[1] * mana_per_t5() if split
+                                   else healed_num * mana_per_t5()})
 
     leaderboard.sort(key=lambda x: x["val"], reverse=True)
 
     medals = ["🥇", "🥈", "🥉"]
-    output = f"```💧 Top Mana Spent (est.) — {season_name_display}\n(Assuming its all T5)\n\n"
+    output = f"```💧 Top Mana Spent — {season_name_display}\n\n"
     for i, lord in enumerate(leaderboard):
         medal = medals[i] if i < 3 else f"{i+1}."
         output += f"{medal} {lord['name']}: +{lord['val']:,}\n"
     output += f"\n📅 {start_date} → {today}```"
-    await send_lb_card(ctx, output, title="Top Mana Spent (est.)", subtitle=f"{season_name_display}  ·  {start_date} → {today}",
-                       rows=[{"aid": l["aid"], "name": l["name"], "val": l["val"]} for l in leaderboard],
+    guessed = any(l["val"] and not l["split"] for l in leaderboard)
+    await send_lb_card(ctx, output, title="Top Mana Spent", subtitle=lb_subtitle(season_name_display, start_date, today),
+                       rows=[{"aid": l["aid"], "name": l["name"], "val": l["val"], "sub": split_label(l["split"])}
+                             for l in leaderboard],
                        accent=LB_ACCENTS["mana"], group=True,
-                       footer=f"Estimate: T4/T5 healed x {mana_per_t5()} mana, assuming all T5")
+                       footer=f"T4 Healed × {mana_per_t4()}  +  T5 Healed × {mana_per_t5()}"
+                              + ("  ·  Players Without A Split Are Counted As All T5" if guessed else ""))
 
 
 # Per-channel short-term conversation memory for !ask follow-ups, kept in SQLite so a deploy/restart
@@ -10072,15 +10196,15 @@ async def rss_leaderboard(ctx, season_name: str = None):
     
     leaderboard.sort(key=lambda x: x["rss"], reverse=True)
     
-    output = f"```💰 Top Resource Spenders - {season_name}\n"
+    output = f"```💰 Top Resource Spenders - {season_name_display}\n"
     medals = ["🥇", "🥈", "🥉"]
     for i, lord in enumerate(leaderboard):
         medal = medals[i] if i < 3 else f"{i+1}."
         output += f"{medal} {lord['name']}: {lord['rss']:,}\n"
     output += f"📅 {start_date} → {actual_end_date}```"
-    await send_lb_card(ctx, output, title="Top Resource Spenders", subtitle=f"{season_name}  ·  {start_date} → {actual_end_date}",
+    await send_lb_card(ctx, output, title="Top Resource Spenders", subtitle=lb_subtitle(season_name_display, start_date, actual_end_date),
                        rows=[{"aid": l["aid"], "name": l["name"], "val": l["rss"]} for l in leaderboard],
-                       accent=LB_ACCENTS["rss"], group=True, prefix="")
+                       accent=LB_ACCENTS["rss"], group=True)
 
 
 async def get_rankings_for_stat(ctx, stat_key, start_date, end_date):
@@ -13412,12 +13536,10 @@ async def _server_leaderboard(ctx, server_num, stat_field, emoji, label, top_n=2
     add_rank_deltas(scored, db_get_prev_ranks(picked, stat_field))
     _arrows = any(r.get("delta") for r in scored)
     await send_lb_card(ctx, "\n".join(lines), title=f"Top {label}",
-                       subtitle=f"S#{picked}" + (f"  ·  {_sd} → {_ed}" if _sd and _ed else ""),
+                       subtitle=server_lb_subtitle(picked, _sd, _ed), layout="stop",
                        rows=scored, accent=LB_ACCENTS.get(stat_field, card_render.BLUE), group=group_only,
                        skip_zero=True, max_rows=top_n,
-                       footer=" · ".join(x for x in (
-                           "Bar color: green = requirement met, yellow = on pace, red = behind" if stat_field == "deaths" else None,
-                           "▲▼ = places moved since the previous upload" if _arrows else None) if x) or None,
+                       footer="▲▼ Places Moved Since The Last Update" if _arrows else None,
                        level_fn=(lambda r: _deads_level(r["val"], r.get("hp"), None, _ed)) if stat_field == "deaths" else None)
 
 
@@ -13689,11 +13811,11 @@ async def stopmana(ctx, *, arg: str = None):
     lines.append("```")
     _sd, _ed = lords[0].get("start_date"), lords[0].get("end_date")
     add_rank_deltas(scored, db_get_prev_ranks(picked, "mana"))
-    await send_lb_card(ctx, "\n".join(lines), title=f"Top {scope_label}",
-                       subtitle=f"S#{picked}" + (f"  ·  {_sd} → {_ed}" if _sd and _ed else ""),
+    await send_lb_card(ctx, "\n".join(lines), title="Top Mana Spent",
+                       subtitle=server_lb_subtitle(picked, _sd, _ed), layout="stop",
                        rows=scored, accent=LB_ACCENTS["mana"], group=group_only, skip_zero=True, max_rows=top,
-                       footer=f"Exact: (T4 healed x {mana_per_t4()}) + (T5 healed x {mana_per_t5()})"
-                              + ("  ·  ▲▼ = places moved since the previous upload" if any(r.get("delta") for r in scored) else ""))
+                       footer=f"T4 Healed × {mana_per_t4()}  +  T5 Healed × {mana_per_t5()}"
+                              + ("  ·  ▲▼ Places Moved Since The Last Update" if any(r.get("delta") for r in scored) else ""))
 
 @bot.command(name="stopinf")
 async def stopinf(ctx, *, arg: str = None):

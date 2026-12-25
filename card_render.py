@@ -610,71 +610,150 @@ def _m(n):
 # ============================================================
 # LEADERBOARD CARD
 # ============================================================
+def date_span(start, end):
+    """Readable date range for card subtitles: '11 Dec - 25 Dec'."""
+    return _date_span(start, end)
+
+
+def _blend(a, b, t):
+    return tuple(int(a[i] * (1 - t) + b[i] * t) for i in range(3))
+
+
+def _rank_arrow(c, right, y, delta, size=15):
+    """Places moved: green triangle up / red triangle down with the number, ending at x=right."""
+    if not delta:
+        return
+    col = GREEN if delta > 0 else RED
+    num = str(abs(delta))
+    c.text(right, y, num, "s", size, col, anchor="rs")
+    x, m, k = right - c.text_w(num, "s", size) - 15, y - size * 0.36, 5
+    pts = [(x, m + k - 1), (x + 10, m + k - 1), (x + 5, m - k)] if delta > 0 else \
+          [(x, m - k + 1), (x + 10, m - k + 1), (x + 5, m + k)]
+    c.d.polygon([(px * S, py * S) for px, py in pts], fill=col)
+
+
+def _fill_row(c, x, y, w, h, frac, color, me):
+    """A list row whose background fills up with colour in proportion to the value."""
+    base = _blend(PANEL, (255, 255, 255), 0.025)
+    c.rect(x, y, w, h, base, r=12)
+    frac = max(0.0, min(1.0, frac))
+    if frac > 0:
+        pw, ph = int(max(24, w * frac) * S), int(h * S)
+        mask = Image.new("L", (pw, ph), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, pw - 1, ph - 1], 12 * S, fill=255)
+        shade = Image.linear_gradient("L").rotate(90).resize((pw, ph)).point(lambda v: int((0.35 + 0.65 * v / 255) * 81))
+        face = Image.new("RGB", (pw, ph), base)
+        face.paste(color, (0, 0), shade)
+        c.im.paste(face, (int(x * S), int(y * S)), mask)
+    if me:
+        c.d.rounded_rectangle([x * S, y * S, (x + w) * S, (y + h) * S], 12 * S, outline=color, width=3)
+
+
 def render_leaderboard_card(d):
-    """d: title, subtitle, accent(rgb), group(bool), unit_prefix('+'),
-    rows: [{name, val, delta(int|None: +up/-down rank change), level('good'|'mid'|'bad'|None), me(bool)}] sorted desc,
-    me_row: optional {rank, name, val} pinned at the bottom when the viewer is outside the list,
-    footer: str. Returns BytesIO PNG."""
+    """Leaderboard image for !top* and !stop*.
+    layout: "stop" = two compact columns (whole server), anything else = one roomy list with pictures.
+    title, subtitle, accent(rgb), group(bool)
+    rows: [{name, val, me(bool), level('good'|'mid'|'bad'|None), delta(int|None, stop only),
+            sub(str|None), avatar(bytes|None) -- both only in the roomy list}] sorted high -> low
+    me_row: {rank, val} for the viewer, shown in the header; legend(bool): deads colours; footer(str)
+    Returns BytesIO PNG."""
     rows = d.get("rows") or []
     accent = d.get("accent") or GOLD_DEFAULT
-    rh = 54
-    # The canvas must be allocated tall enough for however many rows we're given — it used to be a fixed
-    # 2400px, which quietly clipped and black-padded any list past ~40 rows (e.g. after bumping top-N to 50).
-    panel_h = (20 + len(rows) * rh + 10 + (64 if d.get("me_row") else 0)) if rows else 0
-    needed = PAD + 96 + 16 + (panel_h + 16 if rows else 0) + (26 if d.get("footer") else 0) + 10 + PAD
-    c = _Canvas(max(needed, 200))
-    y = PAD
+    two = d.get("layout") == "stop"
+    cw, m, g = 1260, 28, 16
+    iw = cw - 2 * m
+    if two:
+        per = (len(rows) + 1) // 2
+        rh, bar_h = 52, 46
+    else:
+        per = len(rows)
+        rh = 70 if per <= 14 else 58
+        bar_h = rh - 6
+    panel_h = per * rh + 20
+    notes = _wrap(_Canvas(1), d["footer"], "r", 16, iw - 8) if d.get("footer") else []
+    foot_h = (26 if d.get("legend") else 0) + 24 * len(notes)
+    c = _WideCanvas(cw, m + 104 + g + panel_h + (g + foot_h if foot_h else 0) + m - (8 if foot_h else 0))
+    y = m
 
-    # header
-    c.rect(PAD, y, W - 2 * PAD, 96, PANEL)
-    c.rect(PAD, y + 20, 5, 56, accent, r=3)
-    c.text(PAD + 28, y + 22, d.get("title", "Leaderboard"), "b", 30, TEXT)
-    c.text(PAD + 28, y + 62, d.get("subtitle", ""), "r", 15, MUTED)
+    # ---------- header ----------
+    c.panel(m, y, iw, 104)
+    c.glow(m, y + 20, 5, 64, accent, 12, 0.35)
+    c.rect(m, y + 20, 5, 64, accent, r=3)
+    title, size = c.fit(str(d.get("title") or "Leaderboard"), "b", 34, 640, 22)
+    c.text(m + 28, y + 50, title, "b", size, TEXT, anchor="ls")
     if d.get("group"):
-        w = c.text_w("GROUP", "b", 13) + 28
-        c.rect(W - PAD - 28 - w, y + 34, w, 28, PANEL2, r=14)
-        c.text(W - PAD - 28 - w / 2, y + 48, "GROUP", "b", 13, accent, anchor="mm")
-    y += 96 + 16
+        gx = m + 28 + c.text_w(title, "b", size) + 18
+        w = c.text_w("GROUP", "b", 14) + 26
+        c.rect(gx, y + 24, w, 28, _blend(PANEL, accent, 0.18), r=14)
+        c.text(gx + w / 2, y + 43, "GROUP", "b", 14, accent, anchor="ms")
+    sub, size = c.fit(str(d.get("subtitle") or ""), "r", 18, 840, 14)
+    c.text(m + 28, y + 82, sub, "r", size, MUTED, anchor="ls")
+    me = d.get("me_row")
+    if me:
+        right = m + iw - 26
+        w = c.pill(y + 22, me["rank"], right=right)
+        c.text(right - w - 12, y + 44, "YOUR RANK", "s", 16, MUTED, anchor="rs")
+        c.text(right, y + 84, _fmt(me["val"]), "b", 26, TEXT, anchor="rs")
+    y += 104 + g
 
-    # one list, medals for the top 3
-    rest = rows
-    if rest:
-        c.rect(PAD, y, W - 2 * PAD, panel_h, PANEL)
-        top = rows[0]["val"] or 1
-        ry = y + 20
-        for i, r in enumerate(rest):
-            rank = i + 1
-            if r.get("me"):
-                c.rect(PAD + 10, ry - 4, W - 2 * PAD - 20, rh - 4, PANEL2, r=12, outline=accent)
-            medal = _icon(f"medal_{rank}", 30) if rank <= 3 else None
-            if medal:
-                c.im.paste(medal, (int((PAD + 25) * S), int((ry + 5) * S)), medal)
+    # ---------- list ----------
+    top = max([r["val"] for r in rows] or [1]) or 1
+    levels = {"good": GREEN, "mid": YELLOW, "bad": RED}
+    columns = [rows[:per], rows[per:]] if two else [rows]
+    colw = (iw - g) // 2 if two else iw
+    rank = 0
+    for k, column in enumerate(columns):
+        if not column:
+            continue
+        x = m + k * (colw + g)
+        c.panel(x, y, colw, panel_h)
+        for j, r in enumerate(column):
+            rank += 1
+            ry = y + 13 + j * rh
+            _fill_row(c, x + 12, ry, colw - 24, bar_h, r["val"] / top, levels.get(r.get("level"), accent), r.get("me"))
+            mid = ry + bar_h / 2
+            if two:
+                ic_size, cx_, base, num, name_x, name_size = 28, x + 42, mid + 7, 18, x + 74, 20
             else:
-                c.text(PAD + 40, ry + 21, f"{rank}", "b", 16, MUTED, anchor="mm")
-            nm = _fit(c, r["name"], "b" if rank <= 3 else "s", 19 if rank <= 3 else 17, 230)
-            c.text(PAD + 80, ry + 21, nm[0], "b" if rank <= 3 else "s", nm[1], TEXT, anchor="lm")
-            col = {"good": GREEN, "mid": YELLOW, "bad": RED}.get(r.get("level"), accent)
-            c.bar(PAD + 330, ry + 14, 330, 14, r["val"] / top, col)
-            c.text(PAD + 690, ry + 21, f"{d.get('unit_prefix', '+')}{_fmt(r['val'])}", "b", 18 if rank <= 3 else 17, TEXT, anchor="lm")
-            if r.get("delta"):
-                _delta(c, W - PAD - 28, ry + 9, r["delta"])
-            ry += rh
-        if d.get("me_row"):
-            m = d["me_row"]
-            c.d.line([(PAD + 28) * S, (ry + 4) * S, (W - PAD - 28) * S, (ry + 4) * S], fill=TRACK, width=S)
-            ry += 14
-            c.rect(PAD + 10, ry, W - 2 * PAD - 20, 44, PANEL2, r=12, outline=accent)
-            c.text(PAD + 40, ry + 22, f"{m['rank']}", "b", 16, accent, anchor="mm")
-            c.text(PAD + 80, ry + 22, f"{m['name']}  (you)", "s", 17, TEXT, anchor="lm")
-            c.text(PAD + 690, ry + 22, f"{d.get('unit_prefix', '+')}{_fmt(m['val'])}", "b", 17, TEXT, anchor="lm")
-        y += panel_h + 16
+                ic_size, cx_, base, num, name_x, name_size = 36, m + 48, mid + 8, 22, m + 152, 24
+            medal = _icon(f"medal_{rank}", ic_size) if rank <= 3 else None
+            if medal:
+                c.im.paste(medal, (int((cx_ - ic_size / 2) * S), int((mid - ic_size / 2) * S)), medal)
+            else:
+                c.text(cx_, base, str(rank), "b", num, MUTED, anchor="ms")
+            if two:
+                shown = _fmt(r["val"])
+                c.text(x + colw - 72, base, shown, "b", 21, TEXT, anchor="rs")
+                _rank_arrow(c, x + colw - 28, base, r.get("delta"))
+                name_w = x + colw - 72 - c.text_w(shown, "b", 21) - 18 - name_x
+            else:
+                c.avatar(m + 110, mid, 23 if rh == 70 else 20, r.get("avatar"), str(r["name"]))
+                shown = _fmt(r["val"])
+                right = m + iw - 36
+                c.text(right, base, shown, "b", 28, TEXT, anchor="rs")
+                edge = min(right - 214, right - c.text_w(shown, "b", 28) - 30)
+                if r.get("sub"):
+                    c.text(edge, base - 1, r["sub"], "r", 17, _blend(MUTED, TEXT, 0.4), anchor="rs")
+                    edge -= c.text_w(r["sub"], "r", 17) + 24
+                name_w = edge - name_x
+            name, size = c.fit(str(r["name"]), "s", name_size, name_w, 15)
+            c.text(name_x, base, name, "s", size, TEXT, anchor="ls")
+    y += panel_h + g
 
-    if d.get("footer"):
-        c.text(PAD + 4, y + 2, d["footer"], "r", 13, MUTED)
+    # ---------- small print ----------
+    if d.get("legend"):
+        x = m + 4
+        for col, label in ((GREEN, "Requirement Met"), (YELLOW, "On Pace"), (RED, "Behind")):
+            c.d.ellipse([x * S, (y + 4) * S, (x + 10) * S, (y + 14) * S], fill=col)
+            c.text(x + 18, y + 14, label, "r", 16, MUTED, anchor="ls")
+            x += 18 + c.text_w(label, "r", 16) + 26
         y += 26
-    y += 10
+    for line in notes:
+        c.text(m + 4, y + 14, line, "r", 16, MUTED, anchor="ls")
+        y += 24
+
     out = io.BytesIO()
-    c.finish(max(y, 200)).save(out, "PNG", optimize=True)
+    c.finish().save(out, "PNG")
     out.seek(0)
     return out
 
@@ -688,13 +767,6 @@ def _fit(c, s, weight, size, max_w):
     while c.text_w(s, weight, size) > max_w and size > 12:
         size -= 1
     return s, size
-
-
-def _delta(c, right, y, delta, **kw):
-    up = delta > 0
-    col = GREEN if up else RED
-    txt = f"{'▲' if up else '▼'} {abs(delta)}"
-    c.text(right, y + 12, txt, "b", 14, col, anchor="rm")
 
 
 # ============================================================

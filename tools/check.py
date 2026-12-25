@@ -68,6 +68,7 @@ try:
         "progress": lambda: cr.render_progress_card(dict(tag="[T]", name="Test", season="s", start="2026-01-01",
                       end="2026-01-09", account_id="1", power=1, merits="+1", kills="+1", deads="+1", healed="+1")),
         "leaderboard": lambda: cr.render_leaderboard_card(dict(title="t", subtitle="s", accent=cr.RED, rows=_rows)),
+        "server leaderboard": lambda: cr.render_leaderboard_card(dict(layout="stop", title="t", subtitle="s", rows=_rows)),
         "compare": lambda: cr.render_compare_card(dict(a=dict(name="A"), b=dict(name="B"), rows=[("Power", 2, 1)])),
         "events": lambda: cr.render_events_card(dict(now=_now, events=[dict(name="E", dt=_now + timedelta(hours=2),
                       lead=30, channel="c", ping="@p")], total=1)),
