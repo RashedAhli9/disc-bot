@@ -406,6 +406,15 @@ class ProgressCard(unittest.TestCase):
         self.assertEqual(cr._trim_white_frame(logo).size, (220, 220))
         self.assertEqual(cr._trim_white_frame(Image.new("RGB", (220, 220), "white")).size, (220, 220))
 
+    def test_deads_chart_handles_odd_day_lists(self):
+        import card_render as cr
+        dr = {"deaths": 5, "required": 10, "level": "mid", "done": False}
+        for days in (None, [], [("2026-12-25", 1)], [("2026-12-24", 3), ("2026-12-25", 3)], [("bad", 1), ("2026-12-25", 2)],
+                     [("2026-12-28", 0), ("2027-01-03", 9)]):
+            png = cr.render_progress_card(dict(name="N", season="s", start="2026-12-11", end="2026-12-25", deads_req=dr,
+                                               deads_days=days))
+            self.assertTrue(png.read(8).startswith(b"\x89PNG"), days)
+
     def test_card_draws_with_missing_and_extreme_values(self):
         import card_render as cr
         for extra in ({}, {"avatar": b"not a picture"}, {"grade": {"letter": "S", "score": 95}, "single_day": True},

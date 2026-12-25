@@ -371,22 +371,45 @@ class _WideCanvas(_Canvas):
         self.text(x + w - 12, y + h / 2 + 6.5, label, "b", 18, YELLOW if rank == 1 else TEXT, anchor="rs")
         return w
 
-    def area(self, x, y, w, h, values, color):
-        """Trend line with a fading area under it. Needs 2+ values."""
-        vals = [v for v in (values or []) if v is not None]
-        if len(vals) < 2:
+    def day_chart(self, x, y, w, h, days, color):
+        """Trend line with a day under each point. days = [(iso date, value)], oldest first. Points are spaced
+        by date, so a day without data shows as a gap. Returns False when there's nothing to draw."""
+        pts = []
+        for iso, v in days or []:
+            try:
+                pts.append((datetime.date.fromisoformat(str(iso)[:10]), v))
+            except ValueError:
+                continue
+        if len(pts) < 2 or pts[0][0] == pts[-1][0]:
             return False
-        lo, hi = min(vals), max(vals)
-        pts = [(w * S * i / (len(vals) - 1), h * S * (1 - (v - lo) / (hi - lo)) if hi != lo else h * S / 2)
-               for i, v in enumerate(vals)]
+        span = (pts[-1][0] - pts[0][0]).days
+        lo, hi = min(v for _d, v in pts), max(v for _d, v in pts)
+        spot = [(x + w * (d - pts[0][0]).days / span, y + (h * (1 - (v - lo) / (hi - lo)) if hi != lo else h / 2))
+                for d, v in pts]
         pw, ph = int(w * S), int(h * S)
         mask = Image.new("L", (pw, ph), 0)
-        ImageDraw.Draw(mask).polygon([(0, ph)] + pts + [(pw, ph)], fill=255)
+        ImageDraw.Draw(mask).polygon([(0, ph)] + [((a - x) * S, (b - y) * S) for a, b in spot] + [(pw, ph)], fill=255)
         self.im.paste(color, (int(x * S), int(y * S)), ImageChops.multiply(mask, self._fade(pw, ph, 85, 12)))
-        line = [(x * S + a, y * S + b) for a, b in pts]
+        line = [(a * S, b * S) for a, b in spot]
         self.d.line(line, fill=color, width=2 * S, joint="curve")
-        ex, ey = line[-1]
-        self.d.ellipse([ex - 4 * S, ey - 4 * S, ex + 4 * S, ey + 4 * S], fill=color)
+        for i, (a, b) in enumerate(line):
+            r = (4 if i == len(line) - 1 else 2.5) * S
+            self.d.ellipse([a - r, b - r, a + r, b + r], fill=color)
+        # day numbers; the month is written on the first and last one and whenever it changes
+        labels, month = [], None
+        for i, (d, _v) in enumerate(pts):
+            full = d.month != month or i == len(pts) - 1
+            month = d.month
+            text = f"{d.day} {d:%b}" if full else str(d.day)
+            labels.append((spot[i][0], text, self.text_w(text, "s", 13)))
+        end = labels[-1][0] - labels[-1][2] / 2
+        used = -1e9
+        for i, (lx, text, tw) in enumerate(labels):
+            last = i == len(labels) - 1
+            if not last and (lx - tw / 2 < used + 7 or lx + tw / 2 > end - 7):
+                continue
+            self.text(lx, y + h + 20, text, "s", 13, TEXT if last else MUTED, anchor="ms")
+            used = lx + tw / 2
         return True
 
     def avatar(self, cx, cy, r, data, name):
@@ -450,7 +473,7 @@ def render_progress_card(d):
     merits(str), enemy_merits(str), merits_pct(str), merits_rank
     kills, deads, healed (str), kills_rank, deads_rank, healed_rank
     deads_split, healed_split: (t4, t5); mana_est(int) -- shown under Healed
-    deads_req: {deaths, required, level('good'|'mid'|'bad'), done}, deads_spark: [int]
+    deads_req: {deaths, required, level('good'|'mid'|'bad'), done}, deads_days: [(iso date, int)] oldest first
     troops: [(label, int, rank)], others: [(label, int, rank|None)]
     rss: [(label, str)], rss_total(int); coins(str), pets(str), decos(str)
     Returns BytesIO PNG."""
@@ -559,7 +582,7 @@ def render_progress_card(d):
         c.meter(x0, y + 94, x1 - x0, 12, frac, col, glow=True)
     else:
         c.text(x0, y + 78, "Not Available Yet", "s", 20, MUTED, anchor="ls")
-    if c.area(rx + 130, y + 124, rw - 162, 48, d.get("deads_spark"), col):
+    if c.day_chart(rx + 130, y + 120, rw - 178, 44, d.get("deads_days"), col):
         c.text(x0, y + 146, "LAST DAYS", "s", 13, MUTED, anchor="ls")
 
     # ---------- right bottom: troop merits ----------

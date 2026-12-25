@@ -1884,7 +1884,7 @@ async def send_embed_card(send, embed, **kw):
 
 
 def db_get_series(season_id, account_id, field, n=10):
-    """Last n daily values (oldest first) of a season_progress column, signs kept. For trend lines."""
+    """Last n saved days (oldest first) of a season_progress column as [(iso date, value)], signs kept."""
     if field not in ("merits", "deads_gain", "kills_gain", "healed_gain", "power_gain"):
         return []
     try:
@@ -1897,9 +1897,9 @@ def db_get_series(season_id, account_id, field, n=10):
         log_info(f"[SERIES] {e}")
         return []
     out = []
-    for _d, raw in reversed(rows):
+    for day, raw in reversed(rows):
         try:
-            out.append(int(str(raw).replace("+", "").replace(",", "").strip()))
+            out.append((day, int(str(raw).replace("+", "").replace(",", "").strip())))
         except Exception:
             pass
     return out
@@ -5475,7 +5475,7 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
                 "healed_split": (t4_healed_total, t5_healed_total) if (t4_healed_total or t5_healed_total) else None,
                 "deads_req": _dprog,
                 "grade": _grade,
-                "deads_spark": db_get_series(season_id, account_id, "deads_gain"),
+                "deads_days": db_get_series(season_id, account_id, "deads_gain"),
                 "troops": [("Infantry", infantry_total, _rk(infantry_rank)),
                            ("Cavalry", cavalry_total, _rk(cavalry_rank)),
                            ("Archer", marksman_total, _rk(marksman_rank)),
