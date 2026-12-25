@@ -2701,6 +2701,17 @@ def is_stats_empty(stats):
     
     return True
 
+# parse_stats() key -> season_progress column. The columns were created before COS exposed these
+# stats, so four of them have a different name from the key the rest of the bot uses.
+SPLIT_STAT_COLUMNS = {
+    "enemy_merits": "enemy_merits",
+    "t4_dead": "t4_deaths", "t5_dead": "t5_deaths",
+    "t4_healed": "t4_healed_split", "t5_healed": "t5_healed_split",
+}
+# COS has no Enemy Merits / T4-T5 split before this day, so a season that started earlier would
+# only show a partial figure next to a full-season total.
+SPLIT_STATS_TRACKED_SINCE = "2026-08-19"
+
 def db_save_season_progress(season_id, account_id, lord_name, stats, data_date=None):
     """
     Save a member's progress for a specific date in a season.
@@ -2747,10 +2758,13 @@ def db_save_season_progress(season_id, account_id, lord_name, stats, data_date=N
             existing_row = c.fetchone()
             existing = dict(zip(field_names, existing_row)) if existing_row else {}
 
+            key_for_column = {col: key for key, col in SPLIT_STAT_COLUMNS.items()}
             merged = {}
             for f in field_names:
-                new_val = stats.get(f)
+                new_val = stats.get(key_for_column.get(f, f))
                 merged[f] = new_val if _is_real(new_val) else existing.get(f, new_val)
+                if merged[f] is None and f in key_for_column:
+                    merged[f] = new_val  # a real "+0" (e.g. no T4 deaths) is still an answer
 
             c.execute(f"""
                 INSERT OR REPLACE INTO season_progress 
@@ -2960,7 +2974,8 @@ def db_get_season_progress(season_id, account_id, data_date=None):
                        gold_spent, wood_spent, ore_spent, mana_spent,
                        gold_gathered, wood_gathered, ore_gathered, mana_gathered, lord_name, data_date,
                        infantry_merits, cavalry_merits, mage_merits, marksman_merits, other_merits,
-                       t45_healed, t45_dead
+                       t45_healed, t45_dead,
+                       enemy_merits, t4_deaths, t5_deaths, t4_healed_split, t5_healed_split
                 FROM season_progress
                 WHERE season_id=? AND account_id=? AND data_date=?
             """, (season_id, account_id, data_date))
@@ -2998,7 +3013,12 @@ def db_get_season_progress(season_id, account_id, data_date=None):
                 "marksman_merits": row[23],
                 "other_merits": row[24],
                 "t45_healed": row[25],
-                "t45_dead": row[26]
+                "t45_dead": row[26],
+                "enemy_merits": row[27],
+                "t4_dead": row[28],
+                "t5_dead": row[29],
+                "t4_healed": row[30],
+                "t5_healed": row[31]
             }
             log_info(f"[DB HIT] {row[18]} ({account_id}) for {data_date}")
             return stats
@@ -4798,6 +4818,27 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
         if not stats:
             return await msg.edit(content="❌ Failed to fetch stats. Call of Stats may not have released data yet.")
 
+        # Enemy Merits and the T4/T5 split: rows saved before these were stored properly don't
+        # have them. Ask COS once for the SAME date range as the row (a different start date
+        # would not add up with the totals), then save it so the next run needs no fetch.
+        split_keys = list(SPLIT_STAT_COLUMNS)
+        if start_date < SPLIT_STATS_TRACKED_SINCE:
+            for k in split_keys:
+                stats[k] = None
+        elif "data_date" in stats and any(stats.get(k) is None for k in split_keys):
+            try:
+                live = await fetch_stats_for_account(account_id, start_date, end_date_used, skip_cache=True)
+                if live and live.get("enemy_merits") is not None:
+                    for k in split_keys:
+                        stats[k] = live.get(k)
+                    db_save_season_progress(season_id, account_id, stats.get("lord_name") or str(account_id),
+                                            live, end_date_used)
+                else:
+                    log_info(f"[PROGRESS] COS returned no Enemy Merits / T4-T5 split for {account_id} "
+                             f"({start_date} -> {end_date_used})")
+            except Exception as e:
+                log_info(f"[PROGRESS] split-stat fetch failed for {account_id}: {type(e).__name__}: {e}")
+
         # --- Fix missing/negative/zero stats by shifting the range's start date forward ---
         # COS's own range-computed delta (season_start -> today) can occasionally be wrong
         # for a specific account (e.g. after a server/alliance transfer, or when the stored
@@ -4824,14 +4865,7 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
         for field in ["kills_gain", "deads_gain", "healed_gain",
                       "gold_gathered", "wood_gathered", "ore_gathered", "mana_gathered",
                       "infantry_merits", "cavalry_merits", "mage_merits", "marksman_merits",
-                      "other_merits", "t45_healed", "t45_dead",
-                      # Added 2026-12-25: these never got the same day-shift recovery as the
-                      # fields above, so a single transient parse hiccup on the first fetch
-                      # (COS momentarily not rendering the T4/T5 Combat Stats / Advanced War
-                      # Stats block) permanently left Enemy Merits and the T4/T5 split off
-                      # !progress for that run, with nothing retrying it -- even though a
-                      # plain re-fetch of the same page a moment later had the data fine.
-                      "enemy_merits", "t4_dead", "t5_dead", "t4_healed", "t5_healed"]:
+                      "other_merits", "t45_healed", "t45_dead"]:
             if stats.get(field) is None:
                 needs_fix[field] = "missing"  # accept as soon as it's populated at all
 
@@ -4909,17 +4943,13 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
             return t - p if t and t > p else None
 
         def _adv_total(field):
-            # NOTE (fixed 2026-12-25): this used to do `if val:` on the parsed int, which
-            # treats a genuine 0 (e.g. "T4 Units Dead: +0" for a day with no T4 losses) the
-            # same as "missing", silently replacing a true zero with a stale DB fallback
-            # value. Check presence on the raw string instead, so a real zero is kept.
-            raw = stats_adv_today.get(field) if stats_adv_today else None
-            if raw is not None:
-                return _adv_int(raw)
+            val = _adv_int(stats_adv_today.get(field) if stats_adv_today else None)
+            if val:
+                return val
             # This field might be missing from the resolved row even though other fields
             # on it are fine — look past it for the most recent date that has it.
             fallback = db_get_latest_field_value(season_id, account_id, field)
-            return _adv_int(fallback) if fallback is not None else None
+            return _adv_int(fallback) or None
 
         # "Only 1 day of data" should reflect the actual reported date RANGE (start_date to
         # end_date_used) spanning less than a day — e.g. an account added today. The raw DB

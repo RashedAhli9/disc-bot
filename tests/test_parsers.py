@@ -334,5 +334,35 @@ class AskUpgrades(unittest.TestCase):
         self.assertIn("repeat", sb["input_schema"]["properties"])
         self.assertIn("scheduled_time", sb["input_schema"]["properties"])
 
+
+class SplitStatsRoundTrip(unittest.TestCase):
+    """Enemy Merits and the T4/T5 split must survive parse -> save -> read (!progress reads the DB first)."""
+    HTML = "<title>Lord Profile \u2014 Test | Call of Stats</title>" + "".join(
+        f'<span class="subtle">{lab}</span>\n   <div class="value">{val}</div>' for lab, val in [
+            ("Merits", "+3,000"), ("Units Dead", "+50"), ("Enemy Merits", "+2,000"),
+            ("T4 Units Dead", "+0"), ("T5 Units Dead", "+50"),
+            ("T4 Resource Healed", "+100"), ("T5 Resource Healed", "+600")])
+    WANT = {"enemy_merits": "+2,000", "t4_dead": "+0", "t5_dead": "+50", "t4_healed": "+100", "t5_healed": "+600",
+            "t45_healed": "+700", "t45_dead": "+50"}
+
+    def test_round_trip(self):
+        import tempfile
+        old = bot.DB_PROGRESS
+        with tempfile.TemporaryDirectory() as tmp:
+            bot.DB_PROGRESS = os.path.join(tmp, "p.db")
+            try:
+                bot.init_db_progress()
+                bot.migrate_db_progress()
+                # an older row without the split, as saved before the fix
+                self.assertTrue(bot.db_save_season_progress(1, "9", "Test", {"merits": "+3,000"}, "2026-12-25"))
+                self.assertIsNone(bot.db_get_season_progress(1, "9", "2026-12-25")["t4_dead"])
+                stats = bot.parse_stats(self.HTML)
+                self.assertTrue(bot.db_save_season_progress(1, "9", "Test", stats, "2026-12-25"))
+                got = bot.db_get_season_progress(1, "9", "2026-12-25")
+                self.assertEqual({k: got[k] for k in self.WANT}, self.WANT)
+            finally:
+                bot.DB_PROGRESS = old
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
