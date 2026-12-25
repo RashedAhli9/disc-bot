@@ -449,5 +449,27 @@ class LeaderboardCards(unittest.TestCase):
         self.assertEqual(bot.ranked_merits({"merits": "+7", "enemy_merits": "+0"}, "2026-12-11"), 0)
 
 
+class HidePlayers(unittest.TestCase):
+    def test_hidden_players_are_left_out_per_server(self):
+        import tempfile
+        from types import SimpleNamespace as NS
+        old = bot.DB
+        with tempfile.TemporaryDirectory() as tmp:
+            bot.DB = os.path.join(tmp, "e.db")
+            try:
+                roles = [NS(name="111"), NS(name="222"), NS(name="Member")]
+                here, other = NS(id=1, roles=roles), NS(id=2, roles=roles)
+                conn = bot._hidden_db()
+                conn.execute("INSERT INTO leaderboard_hidden VALUES ('1', '111', 'Someone')")
+                conn.commit()
+                conn.close()
+                self.assertEqual(bot.hidden_lords(here), {"111": "Someone"})
+                self.assertEqual([l["account_id"] for l in bot.get_leaderboard_lords(here)], ["222"])
+                self.assertEqual(len(bot.get_leaderboard_lords(other)), 2)
+                self.assertEqual(len(bot.get_all_lords_from_guild(here)), 2)   # still tracked
+            finally:
+                bot.DB = old
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

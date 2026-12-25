@@ -49,6 +49,7 @@ matplotlib.use("Agg")  # headless backend — no display needed on a server
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 import aiohttp
+import unicodedata
 import urllib.parse
 import card_render
 import openpyxl
@@ -325,6 +326,34 @@ def get_all_lords_from_guild(guild):
             })
     
     return lords
+
+def _hidden_db():
+    conn = db_connect(DB)
+    conn.execute("CREATE TABLE IF NOT EXISTS leaderboard_hidden "
+                 "(guild_id TEXT, account_id TEXT, name TEXT, PRIMARY KEY (guild_id, account_id))")
+    return conn
+
+
+def hidden_lords(guild):
+    """{account_id: name} of players taken off this Discord's !top* cards with !hide."""
+    try:
+        conn = _hidden_db()
+        try:
+            rows = conn.execute("SELECT account_id, name FROM leaderboard_hidden WHERE guild_id = ? ORDER BY name",
+                                (str(guild.id),)).fetchall()
+        finally:
+            conn.close()
+        return {r[0]: r[1] for r in rows}
+    except Exception as e:
+        log_error(f"[HIDE] couldn't read the hidden list: {type(e).__name__}: {e}")
+        return {}
+
+
+def get_leaderboard_lords(guild):
+    """Everyone tracked in the guild except the players hidden with !hide."""
+    hidden = hidden_lords(guild)
+    return [l for l in get_all_lords_from_guild(guild) if l["account_id"] not in hidden]
+
 
 # ============================================================
 # CALLOFSTATS CACHE SYSTEM
@@ -4319,11 +4348,12 @@ def build_help_embed(is_owner: bool):
             "`!topmana [season]` — Top mana gathered\n"
             "`!topinf / !topcav / !topmage / !toparcher [season]` — Merit breakdowns (total + daily gain)\n"
             "`!topheal [season]` — Top T4/T5 RSS healed\n"
-            "`!topspent [season]` — Top estimated mana spent (T4/T5 Healed × 72, assuming T5)\n"
+            "`!topspent [season]` — Top mana spent on healing (real T4/T5 split)\n"
             "`!topdeaths [season]` — Most deaths\n"
             "`!topmerits [season]` — Highest merits\n"
             "`!rss [season]` — Top resource spenders\n\n"
-            "*All support an optional `[season]` — e.g. `!topmerits sos1`*"
+            "*All support an optional `[season]` — e.g. `!topmerits sos1`*\n"
+            "`!hide name` / `!unhide name` — Take someone off these or put them back (bot admins). `!hide` alone lists them"
         ),
         inline=False
     )
@@ -6365,7 +6395,7 @@ async def topmana(ctx, season_name: str = None):
     season_id, season_name_display, start_date, created_at = season
     today = resolve_leaderboard_end_date(season_id)
     
-    lords = get_all_lords_from_guild(ctx.guild)
+    lords = get_leaderboard_lords(ctx.guild)
     if not lords:
         return await ctx.send("❌ No members with numeric roles found. Create roles with account IDs as names (e.g., `16322115`).")
     
@@ -6457,7 +6487,7 @@ async def topdeaths(ctx, season_name: str = None):
     season_id, season_name_display, start_date, created_at = season
     today = resolve_leaderboard_end_date(season_id)
     
-    lords = get_all_lords_from_guild(ctx.guild)
+    lords = get_leaderboard_lords(ctx.guild)
     if not lords:
         return await ctx.send("❌ No members with numeric roles found. Create roles with account IDs as names (e.g., `16322115`).")
     
@@ -6563,7 +6593,7 @@ async def topmerits(ctx, season_name: str = None):
     season_id, season_name_display, start_date, created_at = season
     today = resolve_leaderboard_end_date(season_id)
     
-    lords = get_all_lords_from_guild(ctx.guild)
+    lords = get_leaderboard_lords(ctx.guild)
     if not lords:
         return await ctx.send("❌ No members with numeric roles found.")
     
@@ -6637,7 +6667,7 @@ async def _top_adv_merit(ctx, season_name, field, emoji, label, tag):
 
     season_id, season_name_display, start_date, created_at = season
 
-    lords = get_all_lords_from_guild(ctx.guild)
+    lords = get_leaderboard_lords(ctx.guild)
     if not lords:
         return await ctx.send("❌ No members with numeric roles found.")
 
@@ -6833,7 +6863,7 @@ async def topheal(ctx, season_name: str = None):
     season_id, season_name_display, start_date, created_at = season
     today = resolve_leaderboard_end_date(season_id)
 
-    lords = get_all_lords_from_guild(ctx.guild)
+    lords = get_leaderboard_lords(ctx.guild)
     if not lords:
         return await ctx.send("❌ No members with numeric roles found.")
 
@@ -6888,7 +6918,7 @@ async def topspent(ctx, season_name: str = None):
     season_id, season_name_display, start_date, created_at = season
     today = resolve_leaderboard_end_date(season_id)
 
-    lords = get_all_lords_from_guild(ctx.guild)
+    lords = get_leaderboard_lords(ctx.guild)
     if not lords:
         return await ctx.send("❌ No members with numeric roles found.")
 
@@ -10176,7 +10206,7 @@ async def rss_leaderboard(ctx, season_name: str = None):
     season_id, season_name_display, start_date, created_at = season
     today = resolve_leaderboard_end_date(season_id)
     
-    lords = get_all_lords_from_guild(ctx.guild)
+    lords = get_leaderboard_lords(ctx.guild)
     if not lords:
         return await ctx.send("❌ No members with numeric roles found.")
     
@@ -10246,6 +10276,7 @@ async def get_rankings_for_stat(ctx, stat_key, start_date, end_date):
         
         for discord_id, account_id in DISCORD_TO_ACCOUNT_ID.items():
             checked_accounts.add(account_id)
+        checked_accounts -= set(hidden_lords(ctx.guild))
         
         # Valid stat keys to prevent SQL injection
         valid_stats = ["power_gain", "merits", "kills_gain", "deads_gain", "healed_gain",
@@ -10303,7 +10334,7 @@ def get_merit_rankings(ctx):
     if not season:
         return {}
     season_id, _name, start_date, _created = season
-    accounts = {str(l["account_id"]) for l in get_all_lords_from_guild(ctx.guild)}
+    accounts = {str(l["account_id"]) for l in get_leaderboard_lords(ctx.guild)}
     fields = ("merits", "enemy_merits", "kills_gain", "deads_gain", "healed_gain")
     scored = []
     try:
@@ -10377,6 +10408,118 @@ async def get_account_id_from_input(ctx, user_input):
         return None
     except Exception as e:
         return None
+
+
+def _tracked_names(guild):
+    """{account_id: newest known in-game name} for everyone tracked in the guild."""
+    names = {l["account_id"]: l["account_id"] for l in get_all_lords_from_guild(guild)}
+    try:
+        conn = db_connect(DB_PROGRESS)
+        try:
+            for aid in names:
+                row = conn.execute("SELECT lord_name FROM season_progress WHERE account_id = ? AND lord_name IS NOT NULL "
+                                   "AND lord_name != ? ORDER BY data_date DESC LIMIT 1", (aid, aid)).fetchone()
+                if row:
+                    names[aid] = row[0]
+        finally:
+            conn.close()
+    except Exception as e:
+        log_info(f"[HIDE] name lookup failed: {type(e).__name__}: {e}")
+    return names
+
+
+async def _find_players(ctx, text, names):
+    """Match comma-separated names / IDs / @mentions against {account_id: name}.
+    Returns ([account_id...], [problem text...])."""
+    def norm(v):
+        return unicodedata.normalize("NFKC", str(v)).strip().lower()
+
+    found, problems = [], []
+    for part in (p.strip() for p in text.split(",")):
+        if not part:
+            continue
+        hits = [aid for aid, nm in names.items() if part == aid or norm(nm) == norm(part)]
+        if not hits and not part.isdigit() and not part.startswith("<@"):
+            hits = [aid for aid, nm in names.items() if norm(part) in norm(nm)]
+        if not hits and not part.isdigit():
+            aid = await get_account_id_from_input(ctx, part)
+            hits = [aid] if aid in names else []
+        if len(hits) == 1:
+            if hits[0] not in found:
+                found.append(hits[0])
+        elif hits:
+            problems.append(f"**{part}** matches more than one player: "
+                            + ", ".join(f"{names[a]} (`{a}`)" for a in hits[:6]) + ". Use the ID.")
+        else:
+            problems.append(f"Couldn't find **{part}**.")
+    return found, problems
+
+
+@bot.command(name="hide")
+async def hide_from_top(ctx, *, players: str = None):
+    """Bot admins: take players off the !top* cards. Usage: !hide name, name2 (or IDs / @mentions). !hide alone lists them."""
+    quiet = discord.AllowedMentions.none()
+    if not ctx.guild:
+        return await ctx.send("❌ Use this in the server.")
+    hidden = hidden_lords(ctx.guild)
+    if not players:
+        if not hidden:
+            return await ctx.send("Nobody is hidden. Use `!hide name` to take someone off the `!top` cards.")
+        return await ctx.send("**Hidden from the `!top` cards:**\n" + "\n".join(f"• {nm} (`{aid}`)" for aid, nm in hidden.items())
+                              + "\n\nUse `!unhide name` to bring someone back.", allowed_mentions=quiet)
+    if not is_bot_admin(ctx.author.id):
+        return await ctx.send("❌ Only bot admins can hide players.")
+    names = _tracked_names(ctx.guild)
+    found, problems = await _find_players(ctx, players, names)
+    lines = []
+    new = [a for a in found if a not in hidden]
+    if new:
+        conn = _hidden_db()
+        try:
+            conn.executemany("INSERT OR REPLACE INTO leaderboard_hidden (guild_id, account_id, name) VALUES (?, ?, ?)",
+                             [(str(ctx.guild.id), a, names[a]) for a in new])
+            conn.commit()
+        finally:
+            conn.close()
+        lines.append("✅ Hidden from the `!top` cards: " + ", ".join(f"**{names[a]}**" for a in new)
+                     + "\nTheir stats are still saved. Use `!unhide` to bring them back.")
+    already = [a for a in found if a in hidden]
+    if already:
+        lines.append("Already hidden: " + ", ".join(names[a] for a in already))
+    lines += [f"❌ {p}" for p in problems]
+    await ctx.send("\n".join(lines)[:1900] or "❌ Tell me who to hide, like `!hide name`.", allowed_mentions=quiet)
+
+
+@bot.command(name="unhide")
+async def unhide_from_top(ctx, *, players: str = None):
+    """Bot admins: put hidden players back on the !top* cards. Usage: !unhide name (or !unhide all)"""
+    quiet = discord.AllowedMentions.none()
+    if not ctx.guild:
+        return await ctx.send("❌ Use this in the server.")
+    if not is_bot_admin(ctx.author.id):
+        return await ctx.send("❌ Only bot admins can do that.")
+    hidden = hidden_lords(ctx.guild)
+    if not hidden:
+        return await ctx.send("Nobody is hidden.")
+    if not players:
+        return await ctx.send("Who should come back? Hidden now: " + ", ".join(hidden.values())
+                              + "\nUse `!unhide name` or `!unhide all`.", allowed_mentions=quiet)
+    if players.strip().lower() == "all":
+        found, problems = list(hidden), []
+    else:
+        found, problems = await _find_players(ctx, players, hidden)
+    lines = []
+    if found:
+        conn = _hidden_db()
+        try:
+            conn.executemany("DELETE FROM leaderboard_hidden WHERE guild_id = ? AND account_id = ?",
+                             [(str(ctx.guild.id), a) for a in found])
+            conn.commit()
+        finally:
+            conn.close()
+        lines.append("✅ Back on the `!top` cards: " + ", ".join(f"**{hidden[a]}**" for a in found))
+    lines += [f"❌ {p} (looked at hidden players only)" for p in problems]
+    await ctx.send("\n".join(lines)[:1900], allowed_mentions=quiet)
 
 
 CHART_STAT_MAP = {
