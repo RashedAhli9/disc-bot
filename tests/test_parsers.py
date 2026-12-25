@@ -364,5 +364,34 @@ class SplitStatsRoundTrip(unittest.TestCase):
                 bot.DB_PROGRESS = old
 
 
+class ProgressCard(unittest.TestCase):
+    @staticmethod
+    def page(url, cls='alt="PFP"', suffix=""):
+        import base64
+        b = base64.urlsafe_b64encode(url.encode()).decode()
+        return f'<img src="/image-proxy/{b}{suffix}" class="profile-picture" {cls}>'
+
+    def test_avatar_is_the_lords_not_the_logged_in_users(self):
+        mine = self.page("https://oss-resource.farlightgames.com/me.jpg", 'alt="Profile Picture"', "?user_pfp=1")
+        lord = self.page("https://oss-resource.farlightgames.com/lord.jpg")
+        self.assertEqual(bot.parse_avatar_url(mine + lord), "https://oss-resource.farlightgames.com/lord.jpg")
+        self.assertIsNone(bot.parse_avatar_url(mine))
+
+    def test_avatar_only_from_the_game_host(self):
+        for url in ("https://evil.example/a.jpg", "http://oss-resource.farlightgames.com/a.jpg",
+                    "https://farlightgames.com.evil.example/a.jpg", "https://notfarlightgames.com/a.jpg"):
+            self.assertIsNone(bot.parse_avatar_url(self.page(url)), url)
+        self.assertIsNone(bot.parse_avatar_url(None))
+
+    def test_card_draws_with_missing_and_extreme_values(self):
+        import card_render as cr
+        for extra in ({}, {"avatar": b"not a picture"}, {"grade": {"letter": "S", "score": 95}, "single_day": True},
+                      {"merits": "+0", "enemy_merits": "+0", "power": 10, "power_now": 12},
+                      {"deads_req": {"deaths": 5, "required": 0, "level": "bad", "done": True}},
+                      {"troops": [("Infantry", 5, 1)] * 4, "others": [("Other", 9, 2)], "tag": "[T]" * 40}):
+            png = cr.render_progress_card(dict(name="N", season="s", start="2026-01-01", end="2026-01-09", **extra))
+            self.assertTrue(png.read(8).startswith(b"\x89PNG"), extra)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

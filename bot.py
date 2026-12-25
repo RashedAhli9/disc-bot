@@ -49,6 +49,7 @@ matplotlib.use("Agg")  # headless backend — no display needed on a server
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 import aiohttp
+import urllib.parse
 import card_render
 import openpyxl
 import io
@@ -333,6 +334,64 @@ _stats_cache = {}
 CACHE_EXPIRY_HOURS = 72  # 3 days
 CACHE_DURATION = 600  # 10 minutes - for in-memory cache of fetched stats
 
+_avatar_urls = {}    # account_id -> picture link seen on the last profile page we opened
+_avatar_cache = {}   # picture link -> image bytes
+AVATAR_HOST = "farlightgames.com"
+AVATAR_MAX_BYTES = 3_000_000
+
+
+def parse_avatar_url(html):
+    """The lord's own picture link from a COS profile page, or None. COS serves it as
+    /image-proxy/<base64 of the game's image link>; the other picture on the page (top bar,
+    ?user_pfp=1) belongs to the account the bot is logged in with, so it must not be used."""
+    import base64
+    try:
+        for tag in re.findall(r"<img\b[^>]*>", html or "", re.DOTALL):
+            if not re.search(r'alt="PFP"', tag):
+                continue
+            m = re.search(r'src="/image-proxy/([A-Za-z0-9_\-=]+)"', tag)
+            if not m:
+                return None
+            raw = m.group(1).rstrip("=")
+            url = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
+            parts = urllib.parse.urlsplit(url)
+            host = (parts.hostname or "").lower()
+            if parts.scheme == "https" and (host == AVATAR_HOST or host.endswith("." + AVATAR_HOST)):
+                return url
+            return None
+    except Exception as e:
+        log_info(f"[AVATAR] couldn't read the picture link: {type(e).__name__}: {e}")
+    return None
+
+
+async def fetch_avatar(account_id):
+    """Picture bytes for !progress, or None (the card then shows the first letter of the name)."""
+    url = _avatar_urls.get(str(account_id))
+    if not url:
+        return None
+    if url in _avatar_cache:
+        return _avatar_cache[url]
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+            async with session.get(url, allow_redirects=False) as resp:
+                if resp.status != 200 or not resp.headers.get("Content-Type", "").startswith("image/"):
+                    log_info(f"[AVATAR] {account_id}: HTTP {resp.status} {resp.headers.get('Content-Type')}")
+                    return None
+                data = b""
+                async for chunk in resp.content.iter_chunked(65536):
+                    data += chunk
+                    if len(data) > AVATAR_MAX_BYTES:
+                        log_info(f"[AVATAR] {account_id}: picture too large, skipped")
+                        return None
+        if len(_avatar_cache) >= 60:
+            _avatar_cache.pop(next(iter(_avatar_cache)))
+        _avatar_cache[url] = data
+        return data
+    except Exception as e:
+        log_info(f"[AVATAR] {account_id}: {type(e).__name__}: {e}")
+        return None
+
+
 async def fetch_alliance_tag(account_id):
     """Fetch just the alliance tag from Call of Stats"""
     import re
@@ -349,6 +408,7 @@ async def fetch_alliance_tag(account_id):
         async with session.get(url, allow_redirects=True) as resp:
             if resp.status == 200:
                 html = await resp.text()
+                _avatar_urls[str(account_id)] = parse_avatar_url(html)
 
                 # Extract alliance tag from <h2 class="higher-value">[TAG]</h2>
                 # (tolerant of attribute order / whitespace / nested tags)
@@ -5310,6 +5370,7 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
             _dead_for_grade = _adv_total("t45_dead") or _parse_stat_num(stats.get("deads_gain"))
             _grade = await member_grade(_parse_stat_num(stats.get("merits")), _dead_for_grade, highest_power, _dprog)
             card = {
+                "avatar": await fetch_avatar(account_id),
                 "tag": alliance_tag, "name": lord_name, "season": season_name,
                 "start": start_date, "end": end_date_used, "account_id": account_id,
                 "single_day": is_single_day,
@@ -5324,7 +5385,6 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
                 "healed_split": (t4_healed_total, t5_healed_total) if (t4_healed_total or t5_healed_total) else None,
                 "deads_req": _dprog,
                 "grade": _grade,
-                "merits_spark": db_get_series(season_id, account_id, "merits"),
                 "deads_spark": db_get_series(season_id, account_id, "deads_gain"),
                 "troops": [("Infantry", infantry_total, _rk(infantry_rank)),
                            ("Cavalry", cavalry_total, _rk(cavalry_rank)),
@@ -5341,12 +5401,6 @@ async def progress(ctx, user_input: str = None, season_input: str = None):
                          if exchange_coins_spent is not None else None,
                 "pets": f"{max_pets:,}" if max_pets is not None else None,
                 "decos": str(max_decorations) if max_decorations is not None else None,
-                "notes": [n for n in (
-                    _grade["text"] if _grade else None,
-                    (f"Merit breakdown as of {adv_yesterday}" if (troop_lines or other_lines) and is_current_season and not adv_is_up_to_date
-                     else f"Merit breakdown final as of {adv_yesterday}" if (troop_lines or other_lines) and not is_current_season
-                     else None),
-                    f"Tip: !progress {account_id} sos2 (or a season ID) for another season") if n],
             }
             png = await asyncio.to_thread(card_render.render_progress_card, card)
             await msg.delete()

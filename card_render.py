@@ -3,12 +3,13 @@ no matter their Discord embed settings.
 
 Everything is drawn at 2x and scaled down so edges are smooth. Fonts live in assets/fonts,
 medal icons in emoji_assets (the same files uploaded as bot emojis)."""
+import datetime
 import functools
 import io
 import os
 import unicodedata
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 FONT_DIR = os.path.join(_HERE, "assets", "fonts")
@@ -243,201 +244,339 @@ def _n(raw):
         return 0
 
 
+# ============================================================
+# PROGRESS CARD
+# ============================================================
+class _WideCanvas(_Canvas):
+    """The !progress canvas: its own width, plus soft gloss and glow. Effects are drawn on small
+    local layers, never full-canvas ones, to keep memory low on Railway."""
+
+    def __init__(self, width, height):
+        self.w, self.h = width, height
+        self.im = Image.new("RGB", (width * S, height * S), BG)
+        self.d = ImageDraw.Draw(self.im)
+
+    def finish(self):
+        return self.im.resize((self.w, self.h), Image.LANCZOS)
+
+    def fit(self, s, weight, size, max_w, smallest=16):
+        """(text, size) that fits max_w: shrink first, then cut with '...'."""
+        while size > smallest and self.text_w(s, weight, size) > max_w:
+            size -= 1
+        if self.text_w(s, weight, size) > max_w:
+            while s and self.text_w(s + "...", weight, size) > max_w:
+                s = s[:-1]
+            s = s.rstrip() + "..."
+        return s, size
+
+    @staticmethod
+    def _fade(w, h, top, bottom):
+        """Vertical L-mode gradient from `top` to `bottom` (0-255)."""
+        return Image.linear_gradient("L").resize((w, h)).point(lambda v: int(top + (bottom - top) * v / 255))
+
+    def panel(self, x, y, w, h, r=16):
+        pw, ph = w * S, h * S
+        mask = Image.new("L", (pw, ph), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, pw - 1, ph - 1], r * S, fill=255)
+        inner = Image.new("L", (pw, ph), 0)
+        ImageDraw.Draw(inner).rounded_rectangle([3, 3, pw - 4, ph - 4], r * S - 3, fill=255)
+        face = Image.new("RGB", (pw, ph), PANEL)
+        face.paste((255, 255, 255), (0, 0), self._fade(pw, ph, 11, 0))
+        face.paste((255, 255, 255), (0, 0), ImageChops.multiply(ImageChops.subtract(mask, inner),
+                                                               self._fade(pw, ph, 30, 8)))
+        self.im.paste(face, (x * S, y * S), mask)
+
+    def glow(self, x, y, w, h, color, blur=16, strength=0.35, round_=False):
+        """Soft halo of `color` around a box (or circle), drawn before the shape itself."""
+        m = blur * 2
+        lw, lh = int(w + 2 * m), int(h + 2 * m)          # 1x is plenty for something blurred
+        layer = Image.new("L", (lw, lh), 0)
+        box = [m, m, m + w, m + h]
+        ld = ImageDraw.Draw(layer)
+        if round_:
+            ld.ellipse(box, fill=int(255 * strength))
+        else:
+            ld.rounded_rectangle(box, min(w, h) / 2, fill=int(255 * strength))
+        layer = layer.filter(ImageFilter.GaussianBlur(blur / 2)).resize((lw * S, lh * S), Image.BICUBIC)
+        self.im.paste(color, (int((x - m) * S), int((y - m) * S)), layer)
+
+    def hair(self, x, y, w=0, h=0):
+        line = tuple(int(PANEL[i] * 0.9 + 255 * 0.1) for i in range(3))
+        self.d.rectangle([x * S, y * S, (x + w) * S + (0 if w else 1), (y + h) * S + (0 if h else 1)], fill=line)
+
+    def meter(self, x, y, w, h, frac, color, glow=False):
+        """Progress bar with a light-to-solid shine."""
+        self.rect(x, y, w, h, TRACK, r=h / 2)
+        frac = max(0.0, min(1.0, frac or 0))
+        if frac <= 0:
+            return
+        fw = max(h, w * frac)
+        if glow:
+            self.glow(x, y, fw, h, color, 16, 0.5)
+        pw, ph = int(fw * S), int(h * S)
+        mask = Image.new("L", (pw, ph), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, pw - 1, ph - 1], ph / 2, fill=255)
+        face = Image.new("RGB", (pw, ph), color)
+        face.paste((255, 255, 255), (0, 0), self._fade(pw, ph, 89, 0))
+        self.im.paste(face, (int(x * S), int(y * S)), mask)
+
+    def pill(self, y, rank, left=None, right=None, h=32):
+        """Rank badge placed by its left or right edge. Medal for the top 3."""
+        if not rank:
+            return 0
+        label = f"#{rank}"
+        ic = _icon(f"medal_{rank}", 22) if rank in (1, 2, 3) else None
+        w = self.text_w(label, "b", 18) + 24 + (26 if ic else 0)
+        x = left if left is not None else right - w
+        self.rect(x, y, w, h, (52, 46, 28) if rank == 1 else PANEL2, r=h / 2)
+        if ic:
+            self.im.paste(ic, (int((x + 9) * S), int((y + (h - 22) / 2) * S)), ic)
+        self.text(x + w - 12, y + h / 2 + 6.5, label, "b", 18, YELLOW if rank == 1 else TEXT, anchor="rs")
+        return w
+
+    def area(self, x, y, w, h, values, color):
+        """Trend line with a fading area under it. Needs 2+ values."""
+        vals = [v for v in (values or []) if v is not None]
+        if len(vals) < 2:
+            return False
+        lo, hi = min(vals), max(vals)
+        pts = [(w * S * i / (len(vals) - 1), h * S * (1 - (v - lo) / (hi - lo)) if hi != lo else h * S / 2)
+               for i, v in enumerate(vals)]
+        pw, ph = int(w * S), int(h * S)
+        mask = Image.new("L", (pw, ph), 0)
+        ImageDraw.Draw(mask).polygon([(0, ph)] + pts + [(pw, ph)], fill=255)
+        self.im.paste(color, (int(x * S), int(y * S)), ImageChops.multiply(mask, self._fade(pw, ph, 85, 12)))
+        line = [(x * S + a, y * S + b) for a, b in pts]
+        self.d.line(line, fill=color, width=2 * S, joint="curve")
+        ex, ey = line[-1]
+        self.d.ellipse([ex - 4 * S, ey - 4 * S, ex + 4 * S, ey + 4 * S], fill=color)
+        return True
+
+    def avatar(self, cx, cy, r, data, name):
+        """Round profile picture; the first letter of the name when there is no usable picture."""
+        size = 2 * r * S
+        pic = None
+        if data:
+            try:
+                pic = Image.open(io.BytesIO(data))
+                if max(pic.size) > 4096:
+                    raise ValueError("picture too large")
+                pic = ImageOps.fit(pic.convert("RGB"), (size, size), Image.LANCZOS)
+            except Exception:
+                pic = None
+        if pic is not None:
+            mask = Image.new("L", (size * 2, size * 2), 0)
+            ImageDraw.Draw(mask).ellipse([0, 0, size * 2 - 1, size * 2 - 1], fill=255)
+            self.im.paste(pic, (int((cx - r) * S), int((cy - r) * S)), mask.resize((size, size), Image.LANCZOS))
+        else:
+            self.d.ellipse([(cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S], fill=PANEL2)
+            runs = _runs(name, "b")
+            letter = next((ch for t, _f in runs for ch in t if ch.isalnum()), "?")
+            self.text(cx, cy + r * 0.34, letter.upper(), "b", int(r * 0.95), MUTED, anchor="ms")
+        r += 1
+        self.d.ellipse([(cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S], outline=(62, 70, 94), width=2 * S)
+
+
+def _nice_date(iso, with_year=False):
+    """'2026-12-11' -> '11 Dec'. Anything unreadable is returned as it came."""
+    try:
+        d = datetime.date.fromisoformat(str(iso)[:10])
+        return f"{d.day} {d:%b}" + (f" {d.year}" if with_year else "")
+    except Exception:
+        return str(iso or "")
+
+
+def _date_span(start, end):
+    """'11 Dec - 25 Dec', with years when the range isn't fully inside the current year."""
+    this_year = str(datetime.date.today().year)
+    old = any(str(v or "")[:4] != this_year for v in (start, end))
+    return f"{_nice_date(start, old)} – {_nice_date(end, old)}"
+
+
+def _pct(x):
+    """100.0 -> '100', 97.25 -> '97.2'"""
+    s = f"{x:.1f}"
+    return s[:-2] if s.endswith(".0") else s
+
+
+def _tier_split(split):
+    if not split or not (split[0] or split[1]):
+        return None
+    return f"T4 {_fmt(split[0] or 0)}  ·  T5 {_fmt(split[1] or 0)}"
+
+
 def render_progress_card(d):
     """d keys (all optional unless noted):
-    tag, name(req), season(req), start, end, account_id, single_day
-    power(int), power_gain(int), power_rank, merits(str), merits_pct(str), merits_rank
+    tag, name(req), season(req), start, end, account_id, single_day, avatar(bytes)
+    grade: {letter, score}
+    power(int), power_gain(int), power_rank, power_now(int), power_now_date
+    merits(str), enemy_merits(str), merits_pct(str), merits_rank
     kills, deads, healed (str), kills_rank, deads_rank, healed_rank
-    deads_req: {deaths, required, level('good'|'mid'|'bad'), done}
+    deads_split, healed_split: (t4, t5); mana_est(int) -- shown under Healed
+    deads_req: {deaths, required, level('good'|'mid'|'bad'), done}, deads_spark: [int]
     troops: [(label, int, rank)], others: [(label, int, rank|None)]
-    rss: [(label, str)], rss_total(int), mana_est(int) -- shown under the Healed tile
-    coins(str), pets(str), decos(str)
-    notes: [str]
+    rss: [(label, str)], rss_total(int); coins(str), pets(str), decos(str)
     Returns BytesIO PNG."""
-    c = _Canvas(1600)
-    y = PAD
+    cw, m, g = 1260, 28, 16
+    iw = cw - 2 * m
+    warn = 44 + g if d.get("single_day") else 0
+    c = _WideCanvas(cw, m + 120 + g + warn + 416 + g + 88 + m)
+    y = m
 
-    # ---------- header ----------
-    c.rect(PAD, y, W - 2 * PAD, 96, PANEL)
-    title = f"{d.get('tag') or ''} {d.get('name') or 'Unknown'}".strip()
-    size = 32
-    while c.text_w(title, "b", size) > W - 2 * PAD - (400 if d.get("grade") else 300) and size > 20:
-        size -= 2
-    c.text(PAD + 28, y + 24, title, "b", size, TEXT)
-    c.text(PAD + 28, y + 66, f"Season {d.get('season')}   ·   {d.get('start')} → {d.get('end')}", "r", 15, MUTED)
-    if d.get("grade"):
-        g = d["grade"]
-        gcol = GRADE_COLORS.get(g["letter"], MUTED)
-        cx_, cy_ = W - PAD - 28 - 150 - 44, y + 48
-        r_ = 34
-        c.d.ellipse([(cx_ - r_) * S, (cy_ - r_) * S, (cx_ + r_) * S, (cy_ + r_) * S],
-                    fill=tuple(int(PANEL[i] * 0.75 + gcol[i] * 0.25) for i in range(3)), outline=gcol, width=3 * S)
-        c.text(cx_, cy_ - 2, g["letter"], "b", 40, gcol, anchor="mm")
-        c.text(cx_, cy_ + 46, f"{g['score']:.0f}/100", "s", 12, MUTED, anchor="mm")
-    c.text(W - PAD - 28, y + 28, "PROGRESS REPORT", "s", 13, MUTED, anchor="ra")
+    # ---------- header: picture + name | grade | power ----------
+    c.panel(m, y, iw, 120)
+    name = str(d.get("name") or "Unknown")
+    c.avatar(m + 70, y + 60, 42, d.get("avatar"), name)
+    tx = m + 134
+    title, size = c.fit(f"{d.get('tag') or ''} {name}".strip(), "b", 34, 405, 22)
+    c.text(tx, y + 54, title, "b", size, TEXT, anchor="ls")
+    sub, size = c.fit(f"Season {d.get('season')}  ·  {_date_span(d.get('start'), d.get('end'))}", "r", 17, 405, 14)
+    c.text(tx, y + 82, sub, "r", size, MUTED, anchor="ls")
     if d.get("account_id"):
-        c.text(W - PAD - 28, y + 52, f"ID {d['account_id']}", "s", 16, BLUE, anchor="ra")
-    y += 96 + 16
+        c.text(tx, y + 104, f"ID {d['account_id']}", "s", 16, BLUE, anchor="ls")
+
+    if d.get("grade"):
+        letter = d["grade"]["letter"]
+        gcol = GRADE_COLORS.get(letter, MUTED)
+        gx, gy, gr = m + iw / 2, y + 60, 40
+        c.glow(gx - gr, gy - gr, 2 * gr, 2 * gr, gcol, 20, 0.22, round_=True)
+        c.d.ellipse([(gx - gr) * S, (gy - gr) * S, (gx + gr) * S, (gy + gr) * S],
+                    fill=tuple(int(PANEL[i] * 0.72 + gcol[i] * 0.28) for i in range(3)), outline=gcol, width=3 * S)
+        c.text(gx, gy + 16.5, letter, "b", 46, gcol, anchor="ms")
+
+    peak, gain, now = d.get("power"), d.get("power_gain"), d.get("power_now")
+    right = m + iw - 26
+    if peak or gain:
+        px = right
+        w = c.pill(y + 20, d.get("power_rank"), right=px)
+        px -= w + 14 if w else 0
+        c.text(px, y + 42, "POWER", "s", 16, MUTED, anchor="rs")
+        px -= c.text_w("POWER", "s", 16) + 11
+        c.text(px, y + 45, _fmt(peak) if peak else f"+{_fmt(gain)}", "b", 30, TEXT, anchor="rs")
+        if peak:
+            c.text(right, y + 78, f"+{_fmt(gain)} This Season" if gain else "No New Peak This Season", "r", 17,
+                   GREEN if gain else MUTED, anchor="rs")
+    if peak and now:
+        diff = now - peak
+        when = f"  ·  {_nice_date(d['power_now_date'])}" if d.get("power_now_date") else ""
+        c.text(right, y + 102, f"Now {_fmt(now)}  ({'+' if diff >= 0 else '−'}{_fmt(abs(diff))} Vs Peak{when})",
+               "r", 16, RED if diff < 0 else GREEN, anchor="rs")
+    y += 120 + g
 
     if d.get("single_day"):
-        c.rect(PAD, y, W - 2 * PAD, 40, (58, 46, 20))
-        c.text(PAD + 20, y + 20, "Only 1 day of data available, showing absolute values", "s", 15, YELLOW, anchor="lm")
-        y += 40 + 16
+        c.rect(m, y, iw, 44, (58, 46, 20))
+        c.text(m + 24, y + 22, "Only 1 Day Of Data Available, Showing Absolute Values", "s", 17, YELLOW, anchor="lm")
+        y += warn
 
-    # ---------- hero tiles: power + merits ----------
-    half = (W - 2 * PAD - 16) // 2
-    th = 140 if (d.get('power_now') and d.get('power')) else 124
-    if d.get("power") or d.get("power_gain"):
-        pv = _fmt(d["power"]) if d.get("power") else f"+{_fmt(d.get('power_gain'))}"
-        if d.get("power") and d.get("power_gain"):
-            sub = f"+{_fmt(d['power_gain'])} this season"
-        elif d.get("power"):
-            sub = "no new peak this season"
-        else:
-            sub = None
-        sub2, sub2c = None, MUTED
-        now, peak = d.get("power_now"), d.get("power")
-        if now and peak:
-            diff = now - peak
-            when = f" · as of {d['power_now_date']}" if d.get("power_now_date") else ""
-            sub2 = f"Now {_fmt(now)} ({'+' if diff >= 0 else '−'}{_fmt(abs(diff))} vs peak){when}"
-            sub2c = RED if diff < 0 else GREEN
-        c.tile(PAD, y, half, th, "Power", pv, GREEN, sub, d.get("power_rank"), sub2=sub2, sub2_color=sub2c)
-    if d.get("merits"):
-        # Enemy Merits (merits earned fighting real enemies) is the headline number here, not
-        # total Merits — total Merits also counts friendly-fire merit trading, which doesn't
-        # reflect real contribution. Total Merits is kept as context underneath instead.
-        total_m = _n(d["merits"])
-        enemy_m = d.get("enemy_merits")
-        if enemy_m:
-            enemy_n = _n(enemy_m)
-            pct = f"{enemy_n / total_m * 100:.1f}% real merits" if total_m else None
-            sub2 = f"{d['merits_pct']} of power" if d.get("merits_pct") else None
-            c.tile(PAD + half + 16, y, half, th, "Enemy Merits", enemy_m.lstrip("+"), RED, pct, d.get("merits_rank"),
-                   sub2=sub2, spark=d.get("merits_spark"))
-        else:
-            sub = f"{d['merits_pct']} of power" if d.get("merits_pct") else None
-            c.tile(PAD + half + 16, y, half, th, "Merits", d["merits"].lstrip("+"), RED, sub, d.get("merits_rank"),
-                   spark=d.get("merits_spark"))
-    y += th + 16
+    # ---------- left: merits / kills / deads / healed ----------
+    lw, rh = 650, 104
+    c.panel(m, y, lw, 4 * rh)
+    # The number is Enemy Merits when known: total merits also counts merit trading with friendlies.
+    total_m, enemy = _n(d.get("merits")), d.get("enemy_merits")
+    if enemy:
+        merits = _n(enemy)
+        parts = [f"{_pct(merits / total_m * 100)}% Real Merits"] if total_m else []
+        if peak:
+            parts.append(f"{merits / peak * 100:.1f}% Of Power")
+    else:
+        merits = total_m if d.get("merits") else None
+        parts = [f"{str(d['merits_pct']).lstrip('+')} Of Power"] if merits and d.get("merits_pct") else []
+    mana = f"Mana Spent {_fmt(d['mana_est'])}" if d.get("mana_est") else None
+    rows = [("MERITS", merits, d.get("merits_rank"), "  ·  ".join(parts), None, BLUE),
+            ("KILLS", d.get("kills"), d.get("kills_rank"), None, None, ORANGE),
+            ("DEADS", d.get("deads"), d.get("deads_rank"), _tier_split(d.get("deads_split")), None, RED),
+            ("HEALED", d.get("healed"), d.get("healed_rank"), _tier_split(d.get("healed_split")), mana, PURPLE)]
+    for i, (lab, val, rk, s1, s2, col) in enumerate(rows):
+        ry = y + i * rh
+        if i:
+            c.hair(m + 24, ry, w=lw - 48)
+        c.rect(m, ry + 20, 5, rh - 40, col, r=3)
+        if s2 and not s1:
+            s1, s2 = s2, None
+        off = -15 if s2 else 0 if s1 else 15
+        c.text(m + 28, ry + 47 + off, lab, "s", 18, TEXT, anchor="ls")
+        c.pill(ry + 25 + off, rk, left=m + 28 + c.text_w(lab, "s", 18) + 16)
+        if s1:
+            c.text(m + 28, ry + 76 + off, s1, "s" if s1 == mana else "r", 17, PURPLE if s1 == mana else MUTED,
+                   anchor="ls")
+        if s2:
+            c.text(m + 28, ry + 86, s2, "s", 17, PURPLE, anchor="ls")
+        shown = "—" if val in (None, "") else val if isinstance(val, str) else _fmt(val)
+        c.text(m + lw - 26, ry + 66, shown.lstrip("+"), "b", 40, TEXT if shown != "—" else MUTED, anchor="rs")
 
-    # ---------- combat row ----------
-    def _split_sub(split):
-        if not split or not (split[0] or split[1]):
-            return None
-        return f"T4 {_fmt(split[0]) if split[0] else 0}  ·  T5 {_fmt(split[1]) if split[1] else 0}"
-
-    # No "assuming T5" caveat needed any more -- Call of Stats now reports T4/T5 Healed
-    # separately, so this is the exact (T4 x rate) + (T5 x rate) mana spend, not an estimate.
-    healed_mana_sub = f"Mana spent  +{_fmt(d['mana_est'])}" if d.get("mana_est") else None
-
-    combat = []
-    if d.get("kills"):
-        combat.append(("Kills", d["kills"], ORANGE, d.get("kills_rank"), None, None))
-    if d.get("deads"):
-        combat.append(("Deads", d["deads"], RED, d.get("deads_rank"), _split_sub(d.get("deads_split")), None))
-    if d.get("healed"):
-        combat.append(("Healed", d["healed"], PURPLE, d.get("healed_rank"), _split_sub(d.get("healed_split")),
-                       healed_mana_sub))
-    if combat:
-        n = len(combat)
-        ch = 152 if any(sub2 for *_, sub, sub2 in combat) else (128 if any(sub for *_, sub, _ in combat) else 104)
-        tw = (W - 2 * PAD - 16 * (n - 1)) // n
-        for i, (lab, val, col, rk, sub, sub2) in enumerate(combat):
-            c.tile(PAD + i * (tw + 16), y, tw, ch, lab, str(val).lstrip("+"), col, sub, rk, value_size=30,
-                   sub2=sub2, sub2_color=PURPLE)
-        y += ch + 16
-
-    # ---------- deads requirement ----------
+    # ---------- right top: deads requirement ----------
+    rx = m + lw + g
+    rw = m + iw - rx
+    c.panel(rx, y, rw, 196)
+    x0, x1 = rx + 26, rx + rw - 26
+    c.text(x0, y + 40, "DEADS REQUIREMENT", "s", 16, MUTED, anchor="ls")
     dr = d.get("deads_req")
+    col = RED
     if dr:
-        col = {"good": GREEN, "mid": YELLOW, "bad": RED}.get(dr.get("level"), RED)
-        ph = 112
-        c.rect(PAD, y, W - 2 * PAD, ph, PANEL)
-        c.text(PAD + 28, y + 20, "DEADS REQUIREMENT", "s", 13, MUTED)
-        if dr.get("done"):
-            c.text(W - PAD - 28, y + 18, "DONE", "b", 18, GREEN, anchor="ra")
-        else:
-            c.text(W - PAD - 28, y + 18, f"{_m(dr['required'] - dr['deaths'])} to go", "b", 18, col, anchor="ra")
-        c.text(PAD + 28, y + 42, f"{_m(dr['deaths'])} / {_m(dr['required'])}", "b", 26, TEXT)
-        pct = dr["deaths"] / dr["required"] if dr["required"] else 0
-        c.bar(PAD + 28, y + 84, W - 2 * PAD - 56, 14, pct, col)
-        if d.get("deads_spark"):
-            c.spark(PAD + 330, y + 30, 300, 38, d["deads_spark"], col)
-            c.text(PAD + 330, y + 18, "LAST DAYS", "s", 11, MUTED)
-        y += ph + 16
+        col = GREEN if dr.get("done") else {"good": GREEN, "mid": YELLOW, "bad": RED}.get(dr.get("level"), RED)
+        frac = dr["deaths"] / dr["required"] if dr["required"] else 0
+        c.text(x1, y + 42, "Done" if dr.get("done") else f"{_m(dr['required'] - dr['deaths'])} To Go", "b", 22, col,
+               anchor="rs")
+        c.text(x0 - 1, y + 78, f"{_fmt(dr['deaths'])} / {_fmt(dr['required'])}", "b", 27, TEXT, anchor="ls")
+        c.text(x1, y + 76, f"{_pct(frac * 100)}%", "s", 18, MUTED, anchor="rs")
+        c.meter(x0, y + 94, x1 - x0, 12, frac, col, glow=True)
+    else:
+        c.text(x0, y + 78, "Not Available Yet", "s", 20, MUTED, anchor="ls")
+    if c.area(rx + 130, y + 124, rw - 162, 48, d.get("deads_spark"), col):
+        c.text(x0, y + 146, "LAST DAYS", "s", 13, MUTED, anchor="ls")
 
-    # ---------- troop merits ----------
-    troops = [t for t in (d.get("troops") or []) if t[1]]
-    others = d.get("others") or []
-    if troops or others:
-        rows = max(len(troops), 1) + (len(others) and 1 or 0)
-        hh = 60 + len(troops) * 40 + (36 if others else 0)
-        c.rect(PAD, y, W - 2 * PAD, hh, PANEL)
-        c.text(PAD + 28, y + 22, "TROOP MERITS", "s", 13, MUTED)
-        top = max([t[1] for t in troops] or [1])
-        colors = {"Infantry": BLUE, "Cavalry": ORANGE, "Archer": GREEN, "Magic": PURPLE}
-        ry = y + 54
-        for lab, val, rk in troops:
-            col = colors.get(lab, TEAL)
-            c.text(PAD + 28, ry + 10, lab, "s", 16, TEXT, anchor="lm")
-            c.bar(PAD + 150, ry + 3, 420, 14, val / top, col)
-            c.text(PAD + 590, ry + 10, _fmt(val), "b", 17, TEXT, anchor="lm")
-            if rk:
-                c.rank_pill(W - PAD - 24, ry - 4, rk)
-            ry += 40
-        if others:
-            ox = PAD + 28
-            for lab, val, rk in others:
-                txt = f"{lab}  {_fmt(val)}" + (f"  #{rk}" if rk else "")
-                c.text(ox, ry + 14, txt, "s", 15, MUTED, anchor="lm")
-                ox += c.text_w(txt, "s", 15) + 40
-        y += hh + 16
+    # ---------- right bottom: troop merits ----------
+    ty = y + 196 + g
+    c.panel(rx, ty, rw, 204)
+    c.text(x0, ty + 38, "TROOP MERITS", "s", 16, MUTED, anchor="ls")
+    # T4/T5 Dead is already on the Deads row
+    troops = [t for t in (d.get("troops") or []) if t[1]] + \
+             [t for t in (d.get("others") or []) if t[1] and t[0] != "T4/T5 Dead"]
+    colors = {"Infantry": BLUE, "Cavalry": ORANGE, "Archer": GREEN, "Magic": PURPLE}
+    step, first, ph = (46, 76, 30) if len(troops) <= 3 else (37, 74, 28) if len(troops) == 4 else (30, 69, 26)
+    top = max([t[1] for t in troops] or [1])
+    for i, (lab, val, rk) in enumerate(troops):
+        by = ty + first + i * step
+        c.text(x0, by, lab, "s", 19, TEXT, anchor="ls")
+        c.meter(rx + 120, by - 12, rw - 354, 12, val / top, colors.get(lab, TEAL))
+        c.text(rx + rw - 108, by, _fmt(val), "b", 20, TEXT, anchor="rs")
+        c.pill(by - 7 - ph / 2, rk, right=rx + rw - 22, h=ph)
+    if not troops:
+        c.text(x0, ty + 76, "Not Available Yet", "s", 20, MUTED, anchor="ls")
+    y += 416 + g
 
-    # ---------- resources + achievements ----------
-    chips = []
-    for lab, val in d.get("rss") or []:
-        chips.append((lab, val))
-    if chips:
-        # Mana spent (est.) now shows under the Healed tile above instead of here, since it's
-        # derived directly from the Healed figure.
-        hh = 72
-        c.rect(PAD, y, W - 2 * PAD, hh, PANEL)
-        c.text(PAD + 28, y + 18, "RESOURCES GATHERED", "s", 13, MUTED)
-        cx = PAD + 28
-        for lab, val in chips:
-            c.text(cx, y + 44, lab, "r", 14, MUTED)
-            lw = c.text_w(lab, "r", 14)
-            c.text(cx + lw + 8, y + 44, str(val).lstrip("+"), "b", 16, TEXT)
-            cx += lw + 8 + c.text_w(str(val).lstrip("+"), "b", 16) + 32
-        if d.get("rss_total"):
-            c.text(W - PAD - 28, y + 18, f"Total {_fmt(d['rss_total'])}", "b", 15, GREEN, anchor="ra")
-        y += hh + 16
+    # ---------- small print: resources + achievements ----------
+    c.panel(m, y, iw, 88)
+    mid = m + iw * 0.56
 
-    ach = [("Coins spent", d.get("coins")), ("Max pets", d.get("pets")), ("Max decorations", d.get("decos"))]
-    ach = [(a, b) for a, b in ach if b not in (None, "")]
-    if ach:
-        c.rect(PAD, y, W - 2 * PAD, 72, PANEL)
-        c.text(PAD + 28, y + 18, "ACHIEVEMENTS", "s", 13, MUTED)
-        cx = PAD + 28
-        for lab, val in ach:
-            c.text(cx, y + 44, lab, "r", 14, MUTED)
-            lw = c.text_w(lab, "r", 14)
-            c.text(cx + lw + 8, y + 44, val, "b", 16, TEXT)
-            cx += lw + 8 + c.text_w(val, "b", 16) + 32
-        y += 72 + 16
+    def strip(x, right_, items, most):
+        items = [(a, str(b).lstrip("+") if b not in (None, "") else "n/a") for a, b in items]
+        size_ = 17
+        while True:
+            used = sum(c.text_w(a, "r", size_) + 8 + c.text_w(b, "s", size_) for a, b in items)
+            gap = min(most, (right_ - x - used) / max(1, len(items) - 1))
+            if gap >= 12 or size_ <= 12:
+                break
+            size_ -= 1
+        for a, b in items:
+            c.text(x, y + 63, a, "r", size_, MUTED, anchor="ls")
+            x += c.text_w(a, "r", size_) + 8
+            c.text(x, y + 63, b, "s", size_, TEXT, anchor="ls")
+            x += c.text_w(b, "s", size_) + gap
 
-    # ---------- footer ----------
-    notes = d.get("notes") or []
-    for n in notes:
-        for line in _wrap(c, n, "r", 13, W - 2 * PAD - 8):
-            c.text(PAD + 4, y + 4, line, "r", 13, MUTED)
-            y += 20
-        y += 4
-    y += 12
+    c.text(m + 24, y + 32, "RESOURCES GATHERED", "s", 14, MUTED, anchor="ls")
+    if d.get("rss_total"):
+        c.text(mid - 28, y + 32, f"Total {_fmt(d['rss_total'])}", "s", 15, GREEN, anchor="rs")
+    if d.get("rss"):
+        strip(m + 24, mid - 28, d["rss"], 30)
+    else:
+        c.text(m + 24, y + 63, "Not Available Yet", "r", 17, MUTED, anchor="ls")
+    c.hair(mid, y + 20, h=48)
+    c.text(mid + 24, y + 32, "ACHIEVEMENTS", "s", 14, MUTED, anchor="ls")
+    strip(mid + 24, m + iw - 24, [("Coins", d.get("coins")), ("Pets", d.get("pets")), ("Decorations", d.get("decos"))], 26)
 
     out = io.BytesIO()
-    c.finish(max(y, 200)).save(out, "PNG", optimize=True)
+    c.finish().save(out, "PNG")
     out.seek(0)
     return out
 
