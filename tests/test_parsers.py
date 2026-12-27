@@ -480,6 +480,15 @@ class HidePlayers(unittest.TestCase):
                 bot.DB = old
 
 
+class ManaSpent(unittest.TestCase):
+    def test_uses_each_tiers_own_rate(self):
+        t4, t5 = bot.mana_per_t4(), bot.mana_per_t5()
+        st = {"t4_healed": "+1,000", "t5_healed": "+2,000", "t45_healed": "+3,000"}
+        self.assertEqual(bot.healing_mana_spent(st, "2026-12-11"), (1000 * t4 + 2000 * t5, True))
+        self.assertEqual(bot.healing_mana_spent({"t45_healed": "+3,000"}, "2026-12-11"), (3000 * t5, False))
+        self.assertEqual(bot.healing_mana_spent({}, "2026-12-11"), (0, False))
+
+
 class FindAccount(unittest.TestCase):
     """!find against a pretend Call of Stats with 3,000 players."""
 

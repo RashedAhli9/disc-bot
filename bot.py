@@ -10826,6 +10826,28 @@ async def scoreboard(ctx):
     await ctx.send(file=discord.File(png, filename="scoreboard.png"))
 
 
+def healing_mana_spent(stats, start_date):
+    """(mana spent on healing, exact?) from a stats dict: T4 and T5 healed, each at its own rate. Without the
+    T4/T5 split everything is counted as T5 and exact is False."""
+    if tier_split_text(stats, "healed", start_date):
+        return (_parse_stat_num_global(stats.get("t4_healed")) * mana_per_t4()
+                + _parse_stat_num_global(stats.get("t5_healed")) * mana_per_t5()), True
+    return _parse_stat_num_global(stats.get("t45_healed")) * mana_per_t5(), False
+
+
+async def with_healed_split(stats, season_id, account_id, start_date, end_date):
+    """The same stats with T4/T5 healed filled in when the saved row doesn't have it yet."""
+    if str(start_date) < SPLIT_STATS_TRACKED_SINCE or tier_split_text(stats, "healed", start_date):
+        return stats
+    _name, total, split = await _resolve_t45_healed_for_lord(season_id, account_id, start_date, end_date)
+    if not total:
+        return stats
+    filled = {**stats, "t45_healed": f"+{total:,}"}
+    if split:
+        filled.update(t4_healed=f"+{split[0]:,}", t5_healed=f"+{split[1]:,}")
+    return filled
+
+
 @bot.command(name="compare")
 async def compare(ctx, user1: str = None, user2: str = None):
     """Compare two lords side by side. Usage: !compare truvix rekz (or !compare 16322115 12345678)"""
@@ -10878,6 +10900,8 @@ async def compare(ctx, user1: str = None, user2: str = None):
         
         if not stats1 or not stats2:
             return await msg.edit(content="❌ Failed to fetch stats")
+        stats1 = await with_healed_split(stats1, season_id, account_id1, start_date, end_used)
+        stats2 = await with_healed_split(stats2, season_id, account_id2, start_date, end_used)
         
         # Get highest power and T-kills for both (only if not in database)
         power1 = await fetch_highest_power(account_id1)
@@ -11002,31 +11026,11 @@ async def compare(ctx, user1: str = None, user2: str = None):
         output += f"{name2}: {mg2}\n"
         output += f"\n"
         
-        # RSS Spent
-        output += f"💰 RSS Spent\n"
-        gs1 = stats1.get("gold_spent", "+0")
-        gs2 = stats2.get("gold_spent", "+0")
-        ws1 = stats1.get("wood_spent", "+0")
-        ws2 = stats2.get("wood_spent", "+0")
-        os1 = stats1.get("ore_spent", "+0")
-        os2 = stats2.get("ore_spent", "+0")
-        ms1 = stats1.get("mana_spent", "+0")
-        ms2 = stats2.get("mana_spent", "+0")
-        
-        # Parse with absolute values
-        gs1_val = abs(int(gs1.replace(",", "").replace("+", ""))) if gs1.replace(",", "").replace("+", "").lstrip("-").isdigit() else 0
-        gs2_val = abs(int(gs2.replace(",", "").replace("+", ""))) if gs2.replace(",", "").replace("+", "").lstrip("-").isdigit() else 0
-        ws1_val = abs(int(ws1.replace(",", "").replace("+", ""))) if ws1.replace(",", "").replace("+", "").lstrip("-").isdigit() else 0
-        ws2_val = abs(int(ws2.replace(",", "").replace("+", ""))) if ws2.replace(",", "").replace("+", "").lstrip("-").isdigit() else 0
-        os1_val = abs(int(os1.replace(",", "").replace("+", ""))) if os1.replace(",", "").replace("+", "").lstrip("-").isdigit() else 0
-        os2_val = abs(int(os2.replace(",", "").replace("+", ""))) if os2.replace(",", "").replace("+", "").lstrip("-").isdigit() else 0
-        ms1_val = abs(int(ms1.replace(",", "").replace("+", ""))) if ms1.replace(",", "").replace("+", "").lstrip("-").isdigit() else 0
-        ms2_val = abs(int(ms2.replace(",", "").replace("+", ""))) if ms2.replace(",", "").replace("+", "").lstrip("-").isdigit() else 0
-        
-        output += f"  Gold: {name1} -{gs1_val:,} | {name2} -{gs2_val:,}\n"
-        output += f"  Wood: {name1} -{ws1_val:,} | {name2} -{ws2_val:,}\n"
-        output += f"  Ore: {name1} -{os1_val:,} | {name2} -{os2_val:,}\n"
-        output += f"  Mana: {name1} -{ms1_val:,} | {name2} -{ms2_val:,}\n"
+        # Mana Spent (same sum as !progress)
+        mana1, mana2 = healing_mana_spent(stats1, start_date), healing_mana_spent(stats2, start_date)
+        output += f"💧 Mana Spent\n"
+        output += f"{name1}: {mana1[0]:,}\n"
+        output += f"{name2}: {mana2[0]:,}\n"
         output += f"\n"
         
         # RSS Gathered
@@ -11050,7 +11054,6 @@ async def compare(ctx, user1: str = None, user2: str = None):
         # Image card (visible to everyone); the text above is the fallback.
         try:
             n = _parse_stat_str
-            rss_sp1, rss_sp2 = gs1_val + ws1_val + os1_val + ms1_val, gs2_val + ws2_val + os2_val + ms2_val
             rss_g1 = sum(n(stats1.get(k)) for k in ("gold_gathered", "wood_gathered", "ore_gathered", "mana_gathered"))
             rss_g2 = sum(n(stats2.get(k)) for k in ("gold_gathered", "wood_gathered", "ore_gathered", "mana_gathered"))
             # Same kind of number on both sides: enemy merits only when both players have them
@@ -11072,7 +11075,8 @@ async def compare(ctx, user1: str = None, user2: str = None):
                 ("T5 Kills (All Time)", t5_1, t5_2),
                 ("T4 Kills (All Time)", t4_1, t4_2),
                 ("Mana Gathered", n(mg1), n(mg2)),
-                ("Resources Spent", rss_sp1, rss_sp2),
+                ("Mana Spent", mana1[0], mana2[0], *(None if exact or not val else "Counted As All T5"
+                                                     for val, exact in (mana1, mana2))),
                 ("Resources Gathered", rss_g1, rss_g2),
             ]
             sides = [{"name": name1, "tag": stats1.get("alliance_tag") or "", "aid": account_id1},
