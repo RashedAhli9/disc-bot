@@ -480,6 +480,72 @@ class HidePlayers(unittest.TestCase):
                 bot.DB = old
 
 
+class FindAccount(unittest.TestCase):
+    """!find against a pretend Call of Stats with 3,000 players."""
+
+    def setUp(self):
+        import random
+        import find_account as fa
+        self.fa, rnd = fa, random.Random(4)
+        fa.Finder._pages.clear()
+        self.world = {}
+        for i in range(1, 3001):
+            size = (i / 100) ** -0.4
+            self.world[str(10000 + i)] = {"server": rnd.randint(1, 1000), **{
+                k: int(base * size * rnd.uniform(.8, 1.2)) for k, base in zip(
+                    fa.LABELS, (3.6e8, 2.9e9, 3.1e7, 4100, 4400, 738000, 645000, 1.7e9))}}
+        self.requests = 0
+
+    async def site(self, url):
+        import urllib.parse as up
+        self.requests += 1
+        u = up.urlparse(url)
+        if u.path.startswith("/lord/"):
+            a = self.world[u.path.rsplit("/", 1)[1]]
+            return "".join(f'<span class="subtle">{label}</span>\n <div class="value">{a[k]:,}</div>'
+                           for k, label in self.fa.LABELS.items())
+        q = dict(up.parse_qsl(u.query))
+        servers = set(map(int, q["server"].split(","))) if q.get("server") else None
+        rows = sorted((x for x in self.world.items() if not servers or x[1]["server"] in servers),
+                      key=lambda x: -x[1][q["main_stat"]])[:100]
+        return "<title>Global Leaderboard Results</title>" + "".join(
+            f"<tr><td>{n}</td><td>{i}</td><td>P{i}</td><td>#{a['server']}</td><td>-</td><td>{a[q['main_stat']]:,}</td></tr>"
+            for n, (i, a) in enumerate(rows, 1))
+
+    def find(self, numbers):
+        import asyncio
+        return asyncio.run(self.fa.Finder(self.fa.read_targets(numbers), self.site, pause=0).run())
+
+    def test_finds_big_and_mid_size_accounts(self):
+        for lord in ("10020", "10900"):
+            shot = {k: f"{int(v * .995):,}" for k, v in self.world[lord].items() if k in self.fa.LABELS}
+            shot["highest_power"] = f"{self.world[lord]['highest_power']:,}"
+            r = self.find(shot)
+            self.assertEqual((r["hit"] or {}).get("id"), lord)
+            self.assertLessEqual(r["used"], self.fa.MAX_REQUESTS)
+
+    def test_no_match_is_said_plainly(self):
+        r = self.find({"highest_power": "999,111,222", "units_killed": "123,456,789", "units_dead": "77,000,001"})
+        self.assertIsNone(r["hit"])
+        self.assertLessEqual(self.requests, self.fa.MAX_REQUESTS)
+
+    def test_reading_numbers(self):
+        T = self.fa.Target
+        t = T("56?,509,416")
+        self.assertTrue(t.exact(563509416) and not t.exact(563027372) and t.fits(563027372))
+        self.assertTrue(T("122.8m").fits(122_840_000) and not T("122.8m").exact(122_800_000))
+        self.assertEqual(list(self.fa.read_targets({"victories": "n/a", "defeats": "???", "units_dead": "5,000"})), ["units_dead"])
+        self.assertEqual(bot._find_json('Here: ```json\n{"victories": "1,2", "name": null}\n```'), {"victories": "1,2"})
+        self.assertEqual(bot._find_json("no numbers"), {})
+
+    def test_site_down_is_not_a_wrong_answer(self):
+        async def down(url):
+            return "<title>502: Bad gateway</title>"
+        import asyncio
+        with self.assertRaises(self.fa.SiteBusy):
+            asyncio.run(self.fa.Finder(self.fa.read_targets({"victories": "500,000", "defeats": "400,000"}), down, pause=0).run())
+
+
 class Logging(unittest.TestCase):
     def test_bot_messages_reach_the_log(self):
         """The web server used to take over logging, so every log_info() line was dropped."""
