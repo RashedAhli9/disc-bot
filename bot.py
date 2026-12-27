@@ -1144,7 +1144,7 @@ def get_cached_stats(account_id, start_date, end_date):
         cached = _stats_cache[cache_key]
         age_hours = (datetime.utcnow() - cached["timestamp"]).total_seconds() / 3600
         if age_hours < CACHE_EXPIRY_HOURS:
-            log_info(f"[CACHE HIT] {account_id} (age: {int(age_hours)}h)")
+            log_debug(f"[CACHE HIT] {account_id} (age: {int(age_hours)}h)")
             return cached["stats"]
         else:
             del _stats_cache[cache_key]
@@ -1155,7 +1155,7 @@ def set_cached_stats(account_id, start_date, end_date, stats):
     """Store stats in cache with timestamp"""
     cache_key = f"{account_id}_{start_date}_{end_date}"
     _stats_cache[cache_key] = {"timestamp": datetime.utcnow(), "stats": stats}
-    log_info(f"[CACHE SET] {account_id}")
+    log_debug(f"[CACHE SET] {account_id}")
 
 # ============================================================
 # SQLITE DATABASE
@@ -3171,7 +3171,7 @@ def db_get_season_progress(season_id, account_id, data_date=None):
                 "t4_healed": row[30],
                 "t5_healed": row[31]
             }
-            log_info(f"[DB HIT] {row[18]} ({account_id}) for {data_date}")
+            log_debug(f"[DB HIT] {row[18]} ({account_id}) for {data_date}")
             return stats
         finally:
             conn.close()
@@ -3335,7 +3335,7 @@ async def fetch_stats_for_account(account_id, start_date, end_date, skip_cache=F
         cached = _stats_cache[cache_key]
         age = (datetime.utcnow() - cached["timestamp"]).total_seconds()
         if age < CACHE_DURATION:
-            log_info(f"[CACHE HIT] Account {account_id} (age: {int(age)}s)")
+            log_debug(f"[CACHE HIT] Account {account_id} (age: {int(age)}s)")
             return cached["stats"]
         else:
             log_info(f"[CACHE EXPIRED] Account {account_id}, fetching fresh data")
