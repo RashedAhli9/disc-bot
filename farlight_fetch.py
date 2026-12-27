@@ -105,7 +105,7 @@ async def _login(page, email, password):
     await page.get_by_text("Character ID").first.wait_for(state="visible", timeout=STEP_TIMEOUT)
 
 
-_FIND_KVK_SEASON_SERVERS_JS = """
+_FIND_KVK_SEASON_SERVERS_JS = r"""
 () => {
   // Each season on the "Your Realm" tab is: title, In Progress/Finished, date range, a row of small
   // numbers (the server IDs in that KvK), then a "Realm Power Comparison and Analysis" button. Grab the
@@ -231,7 +231,9 @@ async def fetch_realm_members(email, password, start_iso, end_iso):
     Raises FetchError (with screenshot + page text when possible) if the Excel itself fails."""
     from playwright.async_api import async_playwright
     async with async_playwright() as p:
-        browser = await p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+        browser = await p.chromium.launch(
+            args=["--no-sandbox", "--disable-dev-shm-usage",
+                  "--disable-gpu"])  # no screen to draw to, and it saves memory (Railway stops the bot at 512 MB)
         try:
             context = await browser.new_context(viewport={"width": 1100, "height": 1100}, accept_downloads=True,
                                                 locale="en-US")

@@ -3,8 +3,32 @@
 # ============================================================
 
 from flask import Flask
+import logging
+import sys
 import threading
 import os
+import warnings
+
+
+def setup_logging():
+    """Send the bot's own messages to the log. This has to run before the web server thread starts: waitress
+    also sets up logging, and whoever is first wins (it hid every log_info line before). Normal lines go to
+    stdout and warnings/errors to stderr, so Railway only marks real problems as errors."""
+    line = logging.Formatter("[%(levelname)s] %(message)s")
+    normal, problems = logging.StreamHandler(sys.stdout), logging.StreamHandler(sys.stderr)
+    normal.addFilter(lambda r: r.levelno < logging.WARNING)
+    problems.setLevel(logging.WARNING)
+    for h in (normal, problems):
+        h.setFormatter(line)
+    logging.basicConfig(level=logging.INFO, handlers=[normal, problems], force=True)
+    for noisy in ("discord", "httpx", "httpcore", "anthropic", "waitress", "matplotlib", "asyncio"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    # utcnow() works fine but prints a warning per call site, which buried everything else
+    warnings.filterwarnings("ignore", message=r".*utcnow\(\) is deprecated.*", category=DeprecationWarning)
+
+
+setup_logging()
+logger = logging.getLogger("bot")
 
 app = Flask(__name__)
 
@@ -14,7 +38,6 @@ def home():
 
 @app.route("/health")
 def health():
-    log_info("[HEALTH CHECK] ping received")
     return "healthy", 200
 
 
@@ -54,19 +77,6 @@ import urllib.parse
 import card_render
 import openpyxl
 import io
-
-# ============================================================
-# LOGGING SYSTEM
-# ============================================================
-
-import logging
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='[%(asctime)s] [%(levelname)s] %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
-)
-logger = logging.getLogger(__name__)
 
 # ============================================================
 # GLOBAL CONFIG
@@ -147,15 +157,8 @@ USERNAME_TO_DISCORD_ID = {
 CACHE_EXPIRY_HOURS = 72  # 3 days - cache validity period
 
 # ============================================================
-# LOGGING SETUP (Simple alternative to print)
+# LOGGING HELPERS (set up at the top of the file)
 # ============================================================
-
-import logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='[%(levelname)s] %(message)s'
-)
-logger = logging.getLogger(__name__)
 
 def log_info(message):
     """Log info message"""
@@ -4069,7 +4072,7 @@ async def self_ping():
             async with session.get(url) as resp:
                 pass
     except Exception as e:
-        log_info("[Self Ping Error]", e)
+        log_info(f"[Self Ping Error] {type(e).__name__}: {e}")
 
 def preload_cache_from_db():
     """Load all recent season data from database into cache on bot startup"""
@@ -13817,6 +13820,18 @@ async def _process_serverupdate_attachment(ctx, attachment):
     log_info(f"[SERVERUPDATE] S#{server_num}: {len(rows)} lords loaded from {attachment.filename}")
 
 
+def free_memory():
+    """Hand memory Python no longer needs back to the system. Railway's free plan stops at 512 MB and the
+    nightly browser needs a good part of it."""
+    import ctypes
+    import gc
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not glibc
+
+
 async def auto_fetch_server_excel():
     """Download the Realm Members Excel from the Game Tools site and load it. Returns a one-line summary.
     Raises RuntimeError / farlight_fetch.FetchError on trouble."""
@@ -13829,7 +13844,11 @@ async def auto_fetch_server_excel():
         raise RuntimeError("No active season — use /newseason first.")
     start_date = season[2]
     end_date = (datetime.utcnow().date() - timedelta(days=1)).isoformat()  # the site's newest day is yesterday (UTC)
-    filename, data, kvk_servers = await farlight_fetch.fetch_realm_members(email, password, start_date, end_date)
+    free_memory()
+    try:
+        filename, data, kvk_servers = await farlight_fetch.fetch_realm_members(email, password, start_date, end_date)
+    finally:
+        free_memory()
     server_num, f_start, f_end = parse_server_filename(filename or "")
     if server_num is None:
         raise RuntimeError(f"Downloaded a file but couldn't read the server number from its name ({filename!r}).")

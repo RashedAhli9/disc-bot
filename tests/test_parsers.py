@@ -480,5 +480,18 @@ class HidePlayers(unittest.TestCase):
                 bot.DB = old
 
 
+class Logging(unittest.TestCase):
+    def test_bot_messages_reach_the_log(self):
+        """The web server used to take over logging, so every log_info() line was dropped."""
+        import subprocess
+        code = ("import sys, time; sys.path.insert(0, %r); import bot; time.sleep(1); "
+                "bot.log_info('hello-info'); bot.log_error('hello-error')") % ROOT
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=90, cwd=ROOT,
+                           env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        self.assertIn("hello-info", r.stdout)
+        self.assertIn("hello-error", r.stderr)
+        self.assertNotIn("hello-error", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
