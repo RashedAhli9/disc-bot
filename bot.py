@@ -10772,7 +10772,7 @@ async def scoreboard(ctx):
     if not season:
         return await ctx.send("❌ No season active. Use `/newseason` to start one.")
     season_id, season_name, start_date, _c = season
-    lords = get_all_lords_from_guild(ctx.guild)
+    lords = get_leaderboard_lords(ctx.guild)
     if not lords:
         return await ctx.send("❌ No members with numeric roles found.")
     async with ctx.typing():
@@ -10788,7 +10788,8 @@ async def scoreboard(ctx):
             dd = row[0] if row else None
             stats = db_get_season_progress(season_id, aid, dd) if dd else None
             if not stats:
-                return {"name": lord["name"], "grade": None, "merits": 0, "deads": 0, "healed": 0, "aid": aid, "dd": None}
+                return {"name": lord["name"], "grade": None, "merits": 0, "deads": 0, "healed": 0, "aid": aid, "dd": None,
+                        "no_data": True}
             hp = _parse_stat_num_global(db_get_latest_field_value(season_id, aid, "highest_power")) or None
             merits = _signed_stat(stats.get("merits"))
             deaths = _signed_stat(stats.get("deads_gain"))
@@ -10796,7 +10797,8 @@ async def scoreboard(ctx):
             prog = deads_progress(deaths, hp, start_date, dd, season_id) if hp else None
             dead_g = _signed_stat(stats.get("t45_dead")) or deaths
             grade = await member_grade(merits, dead_g, hp, prog)
-            return {"name": stats.get("lord_name") or lord["name"], "grade": grade, "merits": merits, "deads": deaths,
+            return {"name": stats.get("lord_name") or lord["name"], "grade": grade,
+                    "merits": ranked_merits(stats, start_date), "merits_sub": real_merits_text(stats, start_date), "deads": deaths,
                     "healed": healed, "aid": aid, "dd": dd,
                     "deads_pct": (prog["deaths"] / prog["required"]) if prog and prog["required"] else None,
                     "level": prog["level"] if prog else None}
@@ -10808,11 +10810,12 @@ async def scoreboard(ctx):
         rows.sort(key=lambda r: (r["grade"]["score"] if r["grade"] else -1, r["merits"]), reverse=True)
         latest = max((r["dd"] for r in rows if r["dd"]), default=start_date)
         try:
+            await attach_avatars(rows)
             png = await asyncio.to_thread(card_render.render_scoreboard_card, {
-                "title": "Group Scoreboard", "subtitle": f"{season_name}  ·  {start_date} → {latest}",
+                "title": "Group Scoreboard", "subtitle": lb_subtitle(season_name, start_date, latest),
                 "rows": rows,
-                "footer": "Grade = average of deads pace vs the season requirement and merits/deads as % of power vs the "
-                          "#25 lord of the strongest servers. S 90+, A 75+, B 60+, C 45+, D 30+, F below."})
+                "footer": "Score = Average Of Deads Pace, And Total Merits And Deads As % Of Power Vs The #25 Lord "
+                          "Of The Strongest Servers"})
         except Exception as e:
             log_info(f"[SCOREBOARD] image failed: {type(e).__name__}: {e}")
             text = "\n".join(f"{i + 1}. {r['name']}: {r['grade']['letter'] if r['grade'] else '-'} "
@@ -10851,6 +10854,7 @@ async def compare(ctx, user1: str = None, user2: str = None):
         stats2 = db_get_season_progress(season_id, account_id2, today)
         
         # If not today, try yesterday
+        end_used = today if (stats1 or stats2) else (date.today() - timedelta(days=1)).isoformat()
         if not stats1:
             yesterday = (date.today() - timedelta(days=1)).isoformat()
             stats1 = db_get_season_progress(season_id, account_id1, yesterday)
@@ -11047,22 +11051,35 @@ async def compare(ctx, user1: str = None, user2: str = None):
             rss_sp1, rss_sp2 = gs1_val + ws1_val + os1_val + ms1_val, gs2_val + ws2_val + os2_val + ms2_val
             rss_g1 = sum(n(stats1.get(k)) for k in ("gold_gathered", "wood_gathered", "ore_gathered", "mana_gathered"))
             rss_g2 = sum(n(stats2.get(k)) for k in ("gold_gathered", "wood_gathered", "ore_gathered", "mana_gathered"))
+            # Same kind of number on both sides: enemy merits only when both players have them
+            real1, real2 = real_merits_text(stats1, start_date), real_merits_text(stats2, start_date)
+            if real1 and real2:
+                merits_row = ("Merits", n(stats1["enemy_merits"]), n(stats2["enemy_merits"]), real1, real2)
+            else:
+                merits_row = ("Total Merits", n(m1), n(m2))
+            heal1, heal2 = n(stats1.get("t45_healed")), n(stats2.get("t45_healed"))
+            if not (heal1 and heal2):
+                heal1, heal2 = n(h1), n(h2)
             cmp_rows = [
-                ("Highest power", power1 or 0, power2 or 0),
-                ("Merits", n(m1), n(m2)),
-                ("Kills (season)", n(k1), n(k2)),
-                ("Deads", n(d1), n(d2)),
-                ("Healed", n(h1), n(h2)),
-                ("T5 kills", t5_1, t5_2),
-                ("T4 kills", t4_1, t4_2),
-                ("Mana gathered", n(mg1), n(mg2)),
-                ("Resources spent", rss_sp1, rss_sp2),
-                ("Resources gathered", rss_g1, rss_g2),
+                ("Highest Power", power1 or 0, power2 or 0),
+                merits_row,
+                ("Kills", n(k1), n(k2)),
+                ("Deads", n(d1), n(d2), tier_split_text(stats1, "dead", start_date), tier_split_text(stats2, "dead", start_date)),
+                ("Healed", heal1, heal2, tier_split_text(stats1, "healed", start_date),
+                 tier_split_text(stats2, "healed", start_date)),
+                ("T5 Kills (All Time)", t5_1, t5_2),
+                ("T4 Kills (All Time)", t4_1, t4_2),
+                ("Mana Gathered", n(mg1), n(mg2)),
+                ("Resources Spent", rss_sp1, rss_sp2),
+                ("Resources Gathered", rss_g1, rss_g2),
             ]
+            sides = [{"name": name1, "tag": stats1.get("alliance_tag") or "", "aid": account_id1},
+                     {"name": name2, "tag": stats2.get("alliance_tag") or "", "aid": account_id2}]
+            for side in sides:
+                side["tag"] = side["tag"] or await fetch_alliance_tag(side["aid"]) or ""
+            await attach_avatars(sides)
             png = await asyncio.to_thread(card_render.render_compare_card, {
-                "a": {"name": name1, "tag": stats1.get("alliance_tag") or ""},
-                "b": {"name": name2, "tag": stats2.get("alliance_tag") or ""},
-                "subtitle": f"{season_name}  ·  {start_date} → {today}", "rows": cmp_rows})
+                "a": sides[0], "b": sides[1], "subtitle": lb_subtitle(season_name, start_date, end_used), "rows": cmp_rows})
             await msg.delete()
             await ctx.send(file=discord.File(png, filename="compare.png"))
         except Exception as e:

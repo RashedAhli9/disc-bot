@@ -812,65 +812,69 @@ def _fit(c, s, weight, size, max_w):
 # COMPARE CARD (head to head)
 # ============================================================
 def render_compare_card(d):
-    """d: a{name,tag}, b{name,tag}, subtitle, rows: [(label, a_val, b_val)], higher_is_better default True."""
-    rows = d["rows"]
-    c = _Canvas(1600)
-    y = PAD
-    half = (W - 2 * PAD - 120) // 2
-    c.rect(PAD, y, W - 2 * PAD, 110, PANEL)
-    ax = PAD + 28
-    bx = W - PAD - 28
-    c.text(ax, y + 22, f"{d['a'].get('tag', '')}", "s", 14, MUTED)
-    na = _fit(c, d["a"]["name"], "b", 30, 340)
-    c.text(ax, y + 44, na[0], "b", na[1], BLUE)
-    c.text(bx, y + 22, f"{d['b'].get('tag', '')}", "s", 14, MUTED, anchor="ra")
-    nb = _fit(c, d["b"]["name"], "b", 30, 340)
-    c.text(bx, y + 44, nb[0], "b", nb[1], ORANGE, anchor="ra")
-    c.text(W / 2, y + 40, "VS", "b", 26, MUTED, anchor="mm")
-    c.text(W / 2, y + 80, d.get("subtitle", ""), "r", 13, MUTED, anchor="mm")
-    y += 110 + 16
+    """Two players head to head.
+    a, b: {name, tag, avatar(bytes|None)}; subtitle
+    rows: [(label, a_val, b_val)] or [(label, a_val, b_val, a_sub, b_sub)] -- the higher number wins the row
+    Returns BytesIO PNG."""
+    rows = [tuple(r) + (None,) * (5 - len(r)) for r in d["rows"]]
+    cw, m, g = 1260, 28, 16
+    iw, mid, rh = cw - 2 * m, cw / 2, 66
+    c = _WideCanvas(cw, m + 136 + g + len(rows) * rh + 20 + m)
+    y = m
 
-    wins_a = wins_b = 0
-    rh = 74
-    panel_h = 20 + len(rows) * rh
-    c.rect(PAD, y, W - 2 * PAD, panel_h, PANEL)
-    ry = y + 14
-    mid = W / 2
-    bar_w = half - 150
-    for label, av, bv in rows:
-        aw, bw = av > bv, bv > av
-        wins_a += aw
-        wins_b += bw
-        top = max(av, bv, 1)
-        c.text(mid, ry + 8, label.upper(), "s", 12, MUTED, anchor="mm")
-        # left bar grows leftwards from center, right bar rightwards
-        by = ry + 24
-        lx = mid - 24
-        c.rect(lx - bar_w, by, bar_w, 14, TRACK, r=7)
-        fw = max(14, bar_w * av / top) if av else 0
-        if fw:
-            c.rect(lx - fw, by, fw, 14, BLUE if aw or av == bv else (60, 100, 150), r=7)
-        rx = mid + 24
-        c.rect(rx, by, bar_w, 14, TRACK, r=7)
-        fw = max(14, bar_w * bv / top) if bv else 0
-        if fw:
-            c.rect(rx, by, fw, 14, ORANGE if bw or av == bv else (150, 95, 50), r=7)
-        c.text(PAD + 28, ry + 31, _fmt(av), "b" if aw else "s", 19 if aw else 17, TEXT if aw else MUTED, anchor="lm")
-        c.text(W - PAD - 28, ry + 31, _fmt(bv), "b" if bw else "s", 19 if bw else 17, TEXT if bw else MUTED, anchor="rm")
-        ry += rh
-    y += panel_h + 16
-
-    # verdict
-    c.rect(PAD, y, W - 2 * PAD, 64, PANEL)
-    if wins_a == wins_b:
-        verdict, vcol = f"Dead even, {wins_a} categories each", MUTED
+    # ---------- header: player | score | player ----------
+    c.panel(m, y, iw, 136)
+    wins = (sum(r[1] > r[2] for r in rows), sum(r[2] > r[1] for r in rows))
+    for who, col, left in ((d["a"], BLUE, True), (d["b"], ORANGE, False)):
+        cx = m + 76 if left else m + iw - 76
+        c.glow(cx - 46, y + 22, 92, 92, col, 18, 0.28, round_=True)
+        c.avatar(cx, y + 68, 46, who.get("avatar"), str(who["name"]))
+        c.d.ellipse([(cx - 47) * S, (y + 21) * S, (cx + 47) * S, (y + 115) * S], outline=col, width=3 * S)
+        tx, anchor = (m + 142, "ls") if left else (m + iw - 142, "rs")
+        name, size = c.fit(str(who["name"]), "b", 32, 290, 20)
+        tag = str(who.get("tag") or "")
+        c.text(tx, y + (68 if tag else 79), name, "b", size, col, anchor=anchor)
+        if tag:
+            c.text(tx, y + 98, tag, "s", 18, MUTED, anchor=anchor)
+    c.text(mid - 24, y + 68, str(wins[0]), "b", 48, TEXT if wins[0] >= wins[1] else MUTED, anchor="rs")
+    c.text(mid, y + 64, "–", "b", 32, MUTED, anchor="ms")
+    c.text(mid + 24, y + 68, str(wins[1]), "b", 48, TEXT if wins[1] >= wins[0] else MUTED, anchor="ls")
+    if wins[0] == wins[1]:
+        verdict, size = "Dead Even", 18
     else:
-        w, n = (d["a"]["name"], wins_a) if wins_a > wins_b else (d["b"]["name"], wins_b)
-        verdict, vcol = f"{w} takes it, {n} of {len(rows)} categories", YELLOW
-    c.text(W / 2, y + 32, verdict, "b", 20, vcol, anchor="mm")
-    y += 64 + 24
+        who, size = c.fit(str((d["a"] if wins[0] > wins[1] else d["b"])["name"]), "s", 18, 235, 14)
+        verdict = f"{who} Wins"
+    c.text(mid, y + 94, verdict, "s", size, YELLOW, anchor="ms")
+    sub, size = c.fit(str(d.get("subtitle") or ""), "r", 15, 300, 12)
+    c.text(mid, y + 117, sub, "r", size, MUTED, anchor="ms")
+    y += 136 + g
+
+    # ---------- one line per stat, bars grow out from the middle ----------
+    c.panel(m, y, iw, len(rows) * rh + 20)
+    inner, reach = 112, 246          # half the label column, longest bar
+    for i, (label, av, bv, asub, bsub) in enumerate(rows):
+        ry = y + 10 + i * rh
+        if i:
+            c.hair(m + 24, ry, w=iw - 48)
+        top = max(av, bv, 1)
+        text, size = c.fit(str(label), "s", 16, 2 * inner - 16, 12)
+        c.text(mid, ry + rh / 2 + 6, text, "s", size, MUTED, anchor="ms")
+        for val, other, small, col, left in ((av, bv, asub, BLUE, True), (bv, av, bsub, ORANGE, False)):
+            won = val > other
+            shade = col if val >= other else _blend(TRACK, col, 0.45)
+            by = ry + rh / 2 - 6
+            x0 = mid - inner - reach if left else mid + inner
+            c.rect(x0, by, reach, 12, TRACK, r=6)
+            if val > 0:
+                fw = max(12, reach * val / top)
+                c.meter(x0 + reach - fw if left else x0, by, fw, 12, 1, shade, glow=won)
+            edge, anchor = (m + 28, "ls") if left else (m + iw - 28, "rs")
+            c.text(edge, ry + (33 if small else 42), _fmt(val), "b", 25, TEXT if val >= other else MUTED, anchor=anchor)
+            if small:
+                c.text(edge, ry + 53, small, "r", 14, MUTED, anchor=anchor)
+
     out = io.BytesIO()
-    c.finish(y).save(out, "PNG", optimize=True)
+    c.finish().save(out, "PNG")
     out.seek(0)
     return out
 
@@ -1171,71 +1175,121 @@ def render_embed_pages(d):
 # SCOREBOARD CARD (whole group, graded)
 # ============================================================
 def render_scoreboard_card(d):
-    """d: title, subtitle, footer, rows: [{name, grade{letter,score}|None, power, merits, deads, healed,
-    deads_pct(0-1+)|None, level('good'|'mid'|'bad'|None), me(bool)}] already sorted best first."""
+    """The whole group graded on one image.
+    title, subtitle, footer
+    rows: [{name, avatar(bytes|None), grade{letter,score}|None, merits, merits_sub(str|None), deads, healed,
+            deads_pct(0-1+)|None, level('good'|'mid'|'bad'|None), me(bool), no_data(bool)}] sorted best first
+    Returns BytesIO PNG."""
     rows = d.get("rows") or []
-    c = _Canvas(2600)
-    y = PAD
-    c.rect(PAD, y, W - 2 * PAD, 96, PANEL)
-    c.rect(PAD, y + 20, 5, 56, YELLOW, r=3)
-    c.text(PAD + 28, y + 22, d.get("title", "Group Scoreboard"), "b", 30, TEXT)
-    c.text(PAD + 28, y + 62, d.get("subtitle", ""), "r", 15, MUTED)
-    letters = [r["grade"]["letter"] for r in rows if r.get("grade")]
-    if letters:
-        best = min(letters, key=lambda l: "SABCDF".index(l))
-        c.text(W - PAD - 28, y + 26, "TOP GRADE", "s", 12, MUTED, anchor="ra")
-        c.text(W - PAD - 28, y + 46, best, "b", 34, GRADE_COLORS.get(best, TEXT), anchor="ra")
-    y += 96 + 16
+    cw, m, g = 1260, 28, 16
+    iw = cw - 2 * m
+    rh = 74 if len(rows) <= 14 else 62
+    panel_h = 40 + len(rows) * rh + 12
+    notes = _wrap(_Canvas(1), d["footer"], "r", 16, iw - 8) if d.get("footer") else []
+    foot_h = 28 + 24 * len(notes)
+    c = _WideCanvas(cw, m + 104 + g + panel_h + g + foot_h + m - 8)
+    y = m
 
-    rh = 66
-    ph = 54 + len(rows) * rh + 10
-    c.rect(PAD, y, W - 2 * PAD, ph, PANEL)
-    cols = {"merits": 520, "deads": 690, "healed": 850}
-    c.text(PAD + 150, y + 26, "LORD", "s", 12, MUTED, anchor="lm")
-    c.text(cols["merits"], y + 26, "MERITS", "s", 12, MUTED, anchor="rm")
-    c.text(cols["deads"], y + 26, "DEADS", "s", 12, MUTED, anchor="rm")
-    c.text(cols["healed"], y + 26, "HEALED", "s", 12, MUTED, anchor="rm")
-    ry = y + 48
+    # ---------- header ----------
+    c.panel(m, y, iw, 104)
+    c.glow(m, y + 20, 5, 64, YELLOW, 12, 0.35)
+    c.rect(m, y + 20, 5, 64, YELLOW, r=3)
+    title, size = c.fit(str(d.get("title") or "Group Scoreboard"), "b", 34, 640, 22)
+    c.text(m + 28, y + 50, title, "b", size, TEXT, anchor="ls")
+    sub, size = c.fit(str(d.get("subtitle") or ""), "r", 18, 840, 14)
+    c.text(m + 28, y + 82, sub, "r", size, MUTED, anchor="ls")
+    right = m + iw - 26
+    mine = next(((i + 1, r) for i, r in enumerate(rows) if r.get("me")), None)
+    if mine:
+        w = c.pill(y + 22, mine[0], right=right)
+        c.text(right - w - 12, y + 44, "YOUR RANK", "s", 16, MUTED, anchor="rs")
+        if mine[1].get("grade"):
+            letter = mine[1]["grade"]["letter"]
+            c.text(right, y + 84, f"Grade {letter}", "b", 24, GRADE_COLORS.get(letter, TEXT), anchor="rs")
+    else:
+        letters = [r["grade"]["letter"] for r in rows if r.get("grade")]
+        if letters:
+            best = min(letters, key="SABCDF".index)
+            c.text(right, y + 40, "TOP GRADE", "s", 16, MUTED, anchor="rs")
+            c.text(right, y + 84, best, "b", 38, GRADE_COLORS.get(best, TEXT), anchor="rs")
+    y += 104 + g
+
+    # ---------- table ----------
+    c.panel(m, y, iw, panel_h)
+    col_grade, col_merits, col_deads, col_healed = m + 440, m + 694, m + 834, m + 984
+    bar_x, bar_w = m + 1016, iw - 1016 - 32
+    for x, label, anchor in ((m + 150, "LORD", "ls"), (col_grade, "GRADE", "ms"), (col_merits, "MERITS", "rs"),
+                             (col_deads, "DEADS", "rs"), (col_healed, "HEALED", "rs"), (bar_x, "DEADS REQ", "ls")):
+        c.text(x, y + 30, label, "s", 14, MUTED, anchor=anchor)
+    levels = {"good": GREEN, "mid": YELLOW, "bad": RED}
     for i, r in enumerate(rows):
+        ry, bar_h = y + 42 + i * rh, rh - 6
+        mid, base = ry + bar_h / 2, ry + bar_h / 2 + 8
+        grade = r.get("grade")
+        col = GRADE_COLORS.get(grade["letter"], MUTED) if grade else MUTED
+        # the grade colour fades out before the numbers start, so they stay easy to read
+        base_col = _blend(PANEL, (255, 255, 255), 0.025)
+        c.rect(m + 12, ry, iw - 24, bar_h, base_col, r=12)
+        if grade:
+            pw, ph = 540 * S, bar_h * S
+            shape = Image.new("L", (pw, ph), 0)
+            ImageDraw.Draw(shape).rounded_rectangle([0, 0, pw + 40 * S, ph - 1], 12 * S, fill=255)
+            fade = Image.linear_gradient("L").rotate(270).resize((pw, ph)).point(lambda v: int(v * 0.32))
+            c.im.paste(col, ((m + 12) * S, ry * S), ImageChops.multiply(shape, fade))
         if r.get("me"):
-            c.rect(PAD + 10, ry - 2, W - 2 * PAD - 20, rh - 4, PANEL2, r=12)
-        rank = i + 1
-        medal = _icon(f"medal_{rank}", 28) if rank <= 3 else None
+            c.d.rounded_rectangle([(m + 12) * S, ry * S, (m + iw - 12) * S, (ry + bar_h) * S], 12 * S,
+                                  outline=col, width=3)
+        medal = _icon(f"medal_{i + 1}", 34) if i < 3 else None
         if medal:
-            c.im.paste(medal, (int((PAD + 22) * S), int((ry + 15) * S)), medal)
+            c.im.paste(medal, (int((m + 46 - 17) * S), int((mid - 17) * S)), medal)
         else:
-            c.text(PAD + 36, ry + 30, str(rank), "b", 15, MUTED, anchor="mm")
-        g = r.get("grade")
-        gx, gy = PAD + 92, ry + 30
-        if g:
-            gcol = GRADE_COLORS.get(g["letter"], MUTED)
-            rr = 20
-            c.d.ellipse([(gx - rr) * S, (gy - rr) * S, (gx + rr) * S, (gy + rr) * S],
-                        fill=tuple(int(PANEL[k] * 0.75 + gcol[k] * 0.25) for k in range(3)), outline=gcol, width=2 * S)
-            c.text(gx, gy - 1, g["letter"], "b", 22, gcol, anchor="mm")
+            c.text(m + 46, base, str(i + 1), "b", 21, MUTED, anchor="ms")
+        c.avatar(m + 108, mid, 24 if rh == 74 else 20, r.get("avatar"), str(r["name"]))
+        name, size = c.fit(str(r["name"]), "s", 23, 222, 15)
+        c.text(m + 150, base, name, "s", size, TEXT, anchor="ls")
+        if grade:
+            gx, gr = col_grade - 26, 21
+            c.d.ellipse([(gx - gr) * S, (mid - gr) * S, (gx + gr) * S, (mid + gr) * S],
+                        fill=_blend(PANEL, col, 0.28), outline=col, width=2 * S)
+            c.text(gx, mid + 8.5, grade["letter"], "b", 24, col, anchor="ms")
+            c.text(gx + 32, base - 1, f"{grade['score']:.0f}", "b", 21, TEXT, anchor="ls")
         else:
-            c.text(gx, gy, "–", "b", 20, MUTED, anchor="mm")
-        nm = _fit(c, r["name"], "b", 18, 210)
-        c.text(PAD + 150, ry + 24, nm[0], "b", nm[1], TEXT, anchor="lm")
-        if g:
-            c.text(PAD + 150, ry + 46, f"score {g['score']:.0f}", "r", 12, MUTED, anchor="lm")
-        c.text(cols["merits"], ry + 24, _fmt(r.get("merits", 0)), "b", 17, TEXT, anchor="rm")
-        c.text(cols["deads"], ry + 24, _fmt(r.get("deads", 0)), "b", 17, TEXT, anchor="rm")
-        c.text(cols["healed"], ry + 24, _fmt(r.get("healed", 0)), "b", 17, TEXT, anchor="rm")
+            c.text(col_grade, base, "—", "b", 21, MUTED, anchor="ms")
+        blank = r.get("no_data")
+        small = None if blank else r.get("merits_sub")
+        for x, key in ((col_merits, "merits"), (col_deads, "deads"), (col_healed, "healed")):
+            up = 8 if small and key == "merits" else 0
+            c.text(x, base - up, "—" if blank else _fmt(r.get(key) or 0), "b", 22, MUTED if blank else TEXT, anchor="rs")
+        if small:
+            c.text(col_merits, base + 13, small, "r", 14, _blend(MUTED, TEXT, 0.35), anchor="rs")
         if r.get("deads_pct") is not None:
-            col = {"good": GREEN, "mid": YELLOW, "bad": RED}.get(r.get("level"), MUTED)
-            c.bar(cols["deads"] - 100, ry + 42, 100, 8, r["deads_pct"], col)
-            c.text(W - PAD - 28, ry + 24, f"{min(r['deads_pct'], 9.99) * 100:.0f}%", "b", 15, col, anchor="rm")
-            c.text(W - PAD - 28, ry + 44, "of deads req", "r", 11, MUTED, anchor="rm")
-        ry += rh
-    y += ph + 16
-    if d.get("footer"):
-        for line in _wrap(c, d["footer"], "r", 13, W - 2 * PAD - 8):
-            c.text(PAD + 4, y + 2, line, "r", 13, MUTED)
-            y += 20
-    y += 14
+            lcol = levels.get(r.get("level"), MUTED)
+            c.text(bar_x, mid - 1, f"{min(r['deads_pct'], 9.99) * 100:.0f}%", "b", 19, lcol, anchor="ls")
+            c.meter(bar_x, mid + 8, bar_w, 9, r["deads_pct"], lcol)
+        else:
+            c.text(bar_x, base, "—", "b", 21, MUTED, anchor="ls")
+    y += panel_h + g
+
+    # ---------- small print ----------
+    x = m + 4
+    for letter, floor in (("S", "90+"), ("A", "75+"), ("B", "60+"), ("C", "45+"), ("D", "30+"), ("F", "Below")):
+        c.text(x, y + 16, letter, "b", 16, GRADE_COLORS[letter], anchor="ls")
+        x += c.text_w(letter, "b", 16) + 6
+        c.text(x, y + 16, floor, "r", 16, MUTED, anchor="ls")
+        x += c.text_w(floor, "r", 16) + 20
+    x = m + iw - 4
+    for lcol, label in ((RED, "Far Behind"), (YELLOW, "A Bit Behind"), (GREEN, "On Track For Deads")):
+        c.text(x, y + 16, label, "r", 16, MUTED, anchor="rs")
+        x -= c.text_w(label, "r", 16) + 18
+        c.d.ellipse([x * S, (y + 6) * S, (x + 10) * S, (y + 16) * S], fill=lcol)
+        x -= 24
+    y += 28
+    for line in notes:
+        c.text(m + 4, y + 16, line, "r", 16, MUTED, anchor="ls")
+        y += 24
+
     out = io.BytesIO()
-    c.finish(max(y, 200)).save(out, "PNG", optimize=True)
+    c.finish().save(out, "PNG")
     out.seek(0)
     return out
 
