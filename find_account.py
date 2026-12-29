@@ -138,6 +138,28 @@ def parse_profile(page):
     return out
 
 
+def parse_history(page):
+    """{name, names, servers} from a player's page: the site lists both oldest first, ending with the current one.
+    None when it isn't a player page."""
+    def text(raw):
+        return " ".join(_html.unescape(re.sub(r"<[^>]+>", "", raw)).split())
+
+    def items(header_id):
+        m = re.search(rf'id="{header_id}"(.*?)(?=class="[^"]*history-dropdown|<script|\Z)', page, re.S)
+        found = re.findall(r'<div class="history-item">(.*?)</div>', m.group(1), re.S) if m else []
+        return [t for t in map(text, found) if t]
+
+    names, servers = items("nameHistoryDropdownHeader"), items("serverHistoryDropdownHeader")
+    title = re.search(r'<h1\b[^>]*\bclass="[^"]*higher-value[^"]*"[^>]*>(.*?)</h1>', page, re.S)
+    now = text(title.group(1)) if title else ""
+    now = re.sub(r"^\[[^\]]*\]\s*", "", now) or (names[-1] if names else "")
+    if not now:
+        return None
+    if not names or names[-1] != now:
+        names.append(now)
+    return {"name": now, "names": names, "servers": servers}
+
+
 def judge(targets, stats):
     """Compare a player's page with the screenshot -> {exact, near, off, distance, level}.
     level: 'sure', 'likely' or 'weak'."""

@@ -583,6 +583,24 @@ class FindAccount(unittest.TestCase):
                                        retry_after=0).run())
 
 
+class NameHistory(unittest.TestCase):
+    PAGE = ("<h1 class='x higher-value'></h1>".replace("'", '"').replace("></", ">\n Super 乂 Cow\n</") + """
+      <div class="lord-glass history-dropdown"><div class="dropdown-header" id="nameHistoryDropdownHeader"><h3>Lord Name History</h3></div>
+      <div class="history-grid"> <div class="history-item">AngryJack杰克</div>
+      <div class="history-item">Tom &amp; J</div> <div class="history-item">Super 乂 Cow</div></div></div>
+      <div class="lord-glass history-dropdown"><div class="dropdown-header" id="serverHistoryDropdownHeader"></div>
+      <div class="history-item">176</div><div class="history-item">357</div></div><script>x</script>""")
+
+    def test_names_and_servers_stay_apart(self):
+        import find_account
+        self.assertEqual(find_account.parse_history(self.PAGE), {
+            "name": "Super 乂 Cow", "names": ["AngryJack杰克", "Tom & J", "Super 乂 Cow"], "servers": ["176", "357"]})
+        self.assertIsNone(find_account.parse_history("<title>Login</title>"))
+
+    def test_the_ai_can_ask_for_it(self):
+        self.assertIn("get_name_history", [t["name"] for t in bot.ASK_TOOLS])
+
+
 class Logging(unittest.TestCase):
     def test_bot_messages_reach_the_log(self):
         """The web server used to take over logging, so every log_info() line was dropped."""
