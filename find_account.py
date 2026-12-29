@@ -31,6 +31,8 @@ MAX_REQUESTS = 45
 MAX_SPREAD = 2500           # more players than this above the account = too small to search for
 PAUSE = 0.8
 PAGE_MAX_AGE = 12 * 3600
+RETRY_AFTER = 4             # seconds before asking for a failed page a second time
+MAX_FAILURES = 4            # give up when this many pages fail even after a retry
 
 
 class SiteBusy(Exception):
@@ -89,7 +91,7 @@ def read_targets(numbers):
     return out
 
 
-def leaderboard_url(stat, servers=None):
+def leaderboard_url(stat, servers=None, lord_id=None):
     # every field the site's own form sends; the empty ones mean "any"
     q = {"ratio_mode": "false", "ratio_stat_1": "", "ratio_stat_2": "", "main_stat": stat,
          "lord_id": "", "operator_lord_id": ">=", "power": "", "operator_power": ">=",
@@ -98,6 +100,8 @@ def leaderboard_url(stat, servers=None):
          "start_date": "", "end_date": ""}
     if servers:
         q.update(server=",".join(str(n) for n in range(servers[0], servers[1] + 1)), operator_server="=")
+    if lord_id:
+        q.update(lord_id=lord_id, operator_lord_id="=")
     return "https://callofstats.com/global_leaderboard/results?" + urllib.parse.urlencode(q)
 
 
@@ -117,6 +121,10 @@ def parse_board(page):
             rows.append((cells[1], int(value), {"name": cells[2], "server": cells[3].lstrip("#").strip(),
                                                 "alliance": cells[4]}))
     return rows
+
+
+def _is_board(page):
+    return "global leaderboard results" in page.lower()
 
 
 def parse_profile(page):
@@ -156,20 +164,38 @@ def judge(targets, stats):
 class Finder:
     _pages = {}      # (stat, servers) -> (time, rows); shared, so looking up several accounts gets quicker
 
-    def __init__(self, targets, download, pause=PAUSE, max_requests=MAX_REQUESTS):
+    def __init__(self, targets, download, pause=PAUSE, max_requests=MAX_REQUESTS, retry_after=RETRY_AFTER):
         self.targets, self.download = targets, download
-        self.pause, self.left = pause, max_requests
-        self.used = 0
-        self.info, self.checked = {}, {}
+        self.pause, self.left, self.retry_after = pause, max_requests, retry_after
+        self.used = self.failures = self.profile_failures = 0
+        self.free_retries = 8
+        self.info, self.checked, self.known = {}, {}, {}     # known: {lord_id: {key: value}} seen on leaderboards
 
-    async def _get(self, url):
-        if self.left <= 0:
-            raise OutOfRequests
-        if self.used:
-            await asyncio.sleep(self.pause)
-        self.left -= 1
-        self.used += 1
-        return await self.download(url)
+    async def _get(self, url, usable=lambda page: True):
+        """One page, asked for a second time when it fails: single pages do fail now and then while the rest of
+        the site is fine. Raises SiteBusy when the second try fails too."""
+        for attempt in (1, 2):
+            if self.left <= 0:
+                raise OutOfRequests
+            if self.used:
+                await asyncio.sleep(self.pause if attempt == 1 else self.retry_after)
+            if attempt == 1 or self.free_retries <= 0:
+                self.left -= 1
+            else:
+                self.free_retries -= 1      # a hiccup on their side shouldn't cut the search short
+            self.used += 1
+            try:
+                page = await self.download(url)
+                if usable(page):
+                    return page
+                error = SiteBusy("the page came back without its numbers")
+            except SiteBusy as e:
+                error = e
+        self.failures += 1
+        raise error
+
+    def _too_many_failures(self):
+        return self.failures >= MAX_FAILURES
 
     async def board(self, key, servers=None):
         old = Finder._pages.get((key, servers))
@@ -177,20 +203,45 @@ class Finder:
             rows = old[1]
         else:
             stat = next(c for k, _l, c in STATS if k == key)
-            page = await self._get(leaderboard_url(stat, servers))
-            rows = parse_board(page)
-            if not rows and "global leaderboard results" not in page.lower():
-                raise SiteBusy("the leaderboard didn't load")
+            rows = parse_board(await self._get(leaderboard_url(stat, servers), _is_board))
             if len(Finder._pages) > 300:
                 Finder._pages.clear()
             Finder._pages[(key, servers)] = (time.time(), rows)
-        self.info.update({r[0]: r[2] for r in rows})
+        for lord_id, value, info in rows:
+            self.info[lord_id] = info
+            self.known.setdefault(lord_id, {})[key] = value
         return rows
+
+    async def _player_stats(self, lord_id):
+        """The player's numbers from their own page. When that page won't load, from the leaderboards instead, and
+        at the very least the numbers already seen."""
+        if self.profile_failures < 2:       # after two failures, assume player pages are down
+            before = self.failures
+            try:
+                return parse_profile(await self._get(profile_url(lord_id), parse_profile))
+            except SiteBusy:
+                self.profile_failures += 1
+                if self.profile_failures == 2:
+                    self.left += 15         # checking through the leaderboards takes more requests
+                self.failures = before      # the leaderboards may be fine
+        stats = dict(self.known.get(lord_id, {}))
+        for key, t in self.targets.items():
+            if key in stats or self._too_many_failures():
+                continue
+            try:
+                stat = next(c for k, _l, c in STATS if k == key)
+                rows = parse_board(await self._get(leaderboard_url(stat, lord_id=lord_id), _is_board))
+            except (SiteBusy, OutOfRequests):
+                continue
+            stats.update({key: v for i, v, _info in rows if i == lord_id})
+            if key in stats and not t.fits(stats[key]):
+                break                       # not this player: don't spend more requests on them
+        return stats
 
     async def check(self, lord_id):
         """Open the player's page and compare every number. Returns the result when it's a sure match."""
         if lord_id not in self.checked:
-            stats = parse_profile(await self._get(profile_url(lord_id)))
+            stats = await self._player_stats(lord_id)
             self.checked[lord_id] = {"id": lord_id, "stats": stats, **self.info.get(lord_id, {}),
                                      **judge(self.targets, stats)}
         r = self.checked[lord_id]
@@ -234,7 +285,14 @@ class Finder:
         todo = [(int(i * size) + 1, int((i + 1) * size)) for i in range(groups)]
         while todo:
             a, b = todo.pop(0)
-            rows = await self.board(key, (a, b))
+            try:
+                rows = await self.board(key, (a, b))
+            except SiteBusy:
+                if self._too_many_failures():
+                    raise
+                if b > a:           # a smaller group is easier for the site
+                    todo += [(a, (a + b) // 2), ((a + b) // 2 + 1, b)]
+                continue
             hit = await self._check_exact(key, rows)
             if hit:
                 return hit, near
@@ -251,6 +309,9 @@ class Finder:
             hit, too_small = await self._run()
         except OutOfRequests:
             pass
+        except SiteBusy:
+            if not any(r["level"] != "weak" for r in self.checked.values()):
+                raise
         others = sorted((r for r in self.checked.values() if r is not hit and r["level"] != "weak"),
                         key=lambda r: (r["level"] != "likely", -len(r["exact"]), r["distance"]))
         return {"hit": hit, "others": others[:3], "too_small": too_small, "used": self.used}
@@ -258,7 +319,12 @@ class Finder:
     async def _run(self):
         found, spread = {}, {}
         for key, t in self.targets.items():
-            rows = await self.board(key)
+            try:
+                rows = await self.board(key)
+            except SiteBusy:
+                if self._too_many_failures() or self.failures == len(self.targets):
+                    raise
+                continue
             hit = await self._check_exact(key, rows)
             if hit:
                 return hit, False

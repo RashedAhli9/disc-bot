@@ -514,6 +514,10 @@ class FindAccount(unittest.TestCase):
             return "".join(f'<span class="subtle">{label}</span>\n <div class="value">{a[k]:,}</div>'
                            for k, label in self.fa.LABELS.items())
         q = dict(up.parse_qsl(u.query))
+        if q.get("lord_id"):
+            a = self.world[q["lord_id"]]
+            return ("<title>Global Leaderboard Results</title><tr><td>1</td><td>%s</td><td>P</td><td>#%s</td><td>-</td>"
+                    "<td>%s</td></tr>" % (q["lord_id"], a["server"], f"{a[q['main_stat']]:,}"))
         servers = set(map(int, q["server"].split(","))) if q.get("server") else None
         rows = sorted((x for x in self.world.items() if not servers or x[1]["server"] in servers),
                       key=lambda x: -x[1][q["main_stat"]])[:100]
@@ -521,9 +525,32 @@ class FindAccount(unittest.TestCase):
             f"<tr><td>{n}</td><td>{i}</td><td>P{i}</td><td>#{a['server']}</td><td>-</td><td>{a[q['main_stat']]:,}</td></tr>"
             for n, (i, a) in enumerate(rows, 1))
 
-    def find(self, numbers):
+    def find(self, numbers, site=None):
         import asyncio
-        return asyncio.run(self.fa.Finder(self.fa.read_targets(numbers), self.site, pause=0).run())
+        return asyncio.run(self.fa.Finder(self.fa.read_targets(numbers), site or self.site, pause=0, retry_after=0).run())
+
+    def shot(self, lord):
+        s = {k: f"{int(v * .995):,}" for k, v in self.world[lord].items() if k in self.fa.LABELS}
+        return {**s, "highest_power": f"{self.world[lord]['highest_power']:,}"}
+
+    def test_one_broken_page_does_not_end_the_search(self):
+        """The site answered HTTP 500 for the player's own page after the leaderboards had already found him."""
+        async def no_profiles(url):
+            if "/lord/" in url:
+                raise self.fa.SiteBusy("HTTP 500")
+            return await self.site(url)
+        r = self.find(self.shot("10900"), no_profiles)
+        self.assertEqual((r["hit"]["id"], r["hit"]["level"]), ("10900", "sure"))
+
+        tries = {}
+
+        async def fails_first_time(url):
+            tries[url] = tries.get(url, 0) + 1
+            if tries[url] == 1 and len(tries) % 5 == 0:
+                raise self.fa.SiteBusy("HTTP 500")
+            return await self.site(url)
+        self.fa.Finder._pages.clear()
+        self.assertEqual(self.find(self.shot("10900"), fails_first_time)["hit"]["id"], "10900")
 
     def test_finds_big_and_mid_size_accounts(self):
         for lord in ("10020", "10900"):
@@ -552,7 +579,8 @@ class FindAccount(unittest.TestCase):
             return "<title>502: Bad gateway</title>"
         import asyncio
         with self.assertRaises(self.fa.SiteBusy):
-            asyncio.run(self.fa.Finder(self.fa.read_targets({"victories": "500,000", "defeats": "400,000"}), down, pause=0).run())
+            asyncio.run(self.fa.Finder(self.fa.read_targets({"victories": "500,000", "defeats": "400,000"}), down, pause=0,
+                                       retry_after=0).run())
 
 
 class Logging(unittest.TestCase):

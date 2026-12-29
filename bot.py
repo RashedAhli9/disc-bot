@@ -11179,9 +11179,11 @@ async def _cos_page(url):
         async with session.get(url, allow_redirects=True) as resp:
             page = await resp.text()
             if resp.status == 429 or resp.status >= 500:
+                log_info(f"[FIND] HTTP {resp.status} from {url[:150]}")
                 raise find_account.SiteBusy(f"HTTP {resp.status}")
             return page
     except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+        log_info(f"[FIND] {type(e).__name__} from {url[:150]}")
         raise find_account.SiteBusy(type(e).__name__) from None
 
 
